@@ -8,15 +8,47 @@ function normalizePosition(value) {
   return POSITIONS.indexOf(position) >= 0 ? position : "bottom"
 }
 
-// When the dock is out: always, until the workspace has a window, only while
-// the pointer is at its edge, or never. A config from before this setting said
-// autohide instead, which hid it always.
-var VISIBILITIES = ["always", "first-app", "hidden", "off"]
+// When the dock is out: always, until the workspace has a window, or only
+// while the pointer is at its edge.
+var VISIBILITIES = ["always", "first-app", "hidden"]
 
-function normalizeVisibility(value, autohide) {
+function normalizeVisibility(value) {
   var visibility = String(value || "").trim().toLowerCase()
-  if (VISIBILITIES.indexOf(visibility) >= 0) return visibility
-  return autohide === true ? "hidden" : "first-app"
+  return VISIBILITIES.indexOf(visibility) >= 0 ? visibility : "always"
+}
+
+// The shelf the icons stand on: always there, there once the workspace has a
+// window, or never.
+var BACKGROUNDS = ["auto", "glassy", "none"]
+
+function normalizeBackground(value) {
+  var background = String(value || "").trim().toLowerCase()
+  return BACKGROUNDS.indexOf(background) >= 0 ? background : "glassy"
+}
+
+// How many times its size the icon under the pointer grows to; 1 is no
+// magnification at all.
+var DEFAULT_MAGNIFICATION = 1.6
+var MAX_MAGNIFICATION = 2.5
+
+function normalizeMagnification(value) {
+  var zoom = typeof value === "number" ? value : NaN
+  return zoom >= 1 ? Math.min(MAX_MAGNIFICATION, zoom) : DEFAULT_MAGNIFICATION
+}
+
+// A setting given as text, the way a command gives it: the value to save, or
+// why it cannot be one.
+function parseSetting(key, text) {
+  var value = String(text === undefined || text === null ? "" : text).trim().toLowerCase()
+  var choices = { position: POSITIONS, visibility: VISIBILITIES, background: BACKGROUNDS }[key]
+  if (choices)
+    return choices.indexOf(value) >= 0 ? { value: value } : { error: key + " must be one of: " + choices.join(", ") }
+  if (key === "magnification") {
+    var zoom = value === "off" ? 1 : Number(value)
+    return zoom >= 1 && zoom <= MAX_MAGNIFICATION ? { value: zoom }
+      : { error: "magnification must be a number from 1 (off) to " + MAX_MAGNIFICATION }
+  }
+  return { error: "unknown setting: " + key + " (position, visibility, background, magnification)" }
 }
 
 // The screen edge a point is closest to, for the dock dragged by its apps
@@ -294,6 +326,9 @@ if (typeof module !== "undefined") {
   module.exports = {
     normalizePosition: normalizePosition,
     normalizeVisibility: normalizeVisibility,
+    normalizeBackground: normalizeBackground,
+    normalizeMagnification: normalizeMagnification,
+    parseSetting: parseSetting,
     isVertical: isVertical,
     nearestEdge: nearestEdge,
     normalizeId: normalizeId,

@@ -63,7 +63,7 @@ PanelWindow {
   // An auto dock is glassy once its workspace has a window, and clear on
   // the wallpaper of an empty one.
   readonly property bool glassy: !!dock && (dock.background === "glassy" || (dock.background === "auto" && occupied))
-  readonly property bool present: !!dock && dock.visibility !== "off" && (floating || !!workspace)
+  readonly property bool present: !!dock && dock.ready && (floating || !!workspace)
   readonly property bool shown: present && fullscreenMode < 2
   // A hidden dock waits off screen until the pointer reaches its edge, and
   // stays while the pointer, a menu, or a drag still needs it. As it comes, the
@@ -102,7 +102,7 @@ PanelWindow {
   // it and the pointer have grown. The slots and their pointer handling stay
   // put; only what is drawn moves. The spot under the pointer is never
   // pushed, so the icon drawn there is the one whose slot the pointer is in.
-  readonly property real maxZoom: 1.6
+  readonly property real maxZoom: dock ? dock.magnification : 1
   readonly property real magnifyReach: slotSize * 2.5
   // Where the pointer is along the dock, in the body's coordinates. It keeps
   // its last place once the pointer leaves, for the lens to close there.
@@ -186,7 +186,7 @@ PanelWindow {
   function moveTo(edge) {
     window.moveRequested = true
     window.holdOpenBriefly()
-    Util.execDetached("omarchy-dock position " + edge)
+    if (window.dock) window.dock.setSetting("position", edge)
   }
 
   onPositionChanged: {
@@ -301,6 +301,7 @@ PanelWindow {
   }
 
   function openSettingsMenu(slot) {
+    if (window.dock) window.dock.rereadMode(window.workspaceId)
     window.menuItem = null
     window.openSubmenu = ""
     window.settingsMenu = true
@@ -382,7 +383,7 @@ PanelWindow {
   }
 
   color: "transparent"
-  WlrLayershell.namespace: "omarchy-dock"
+  WlrLayershell.namespace: "macos-dock"
   WlrLayershell.layer: WlrLayer.Top
   WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
   // Kept clear of the bar's reserved edge. It reserves one of its own only
@@ -1076,7 +1077,7 @@ PanelWindow {
       PopupMenuRow {
         id: positionRow
         visible: window.settingsMenu
-        text: Commons.I18n.t("dock.position")
+        text: strings.t("position")
         submenu: true
         submenuBefore: window.submenuBefore
         highlighted: window.openSubmenu === "position"
@@ -1087,7 +1088,7 @@ PanelWindow {
       PopupMenuRow {
         id: layoutRow
         visible: window.settingsMenu
-        text: Commons.I18n.t("dock.layout")
+        text: strings.t("layout")
         submenu: true
         submenuBefore: window.submenuBefore
         highlighted: window.openSubmenu === "layout"
@@ -1098,7 +1099,7 @@ PanelWindow {
       PopupMenuRow {
         id: visibilityRow
         visible: window.settingsMenu
-        text: Commons.I18n.t("dock.visibility")
+        text: strings.t("visibility")
         submenu: true
         submenuBefore: window.submenuBefore
         highlighted: window.openSubmenu === "visibility"
@@ -1109,7 +1110,7 @@ PanelWindow {
       PopupMenuRow {
         id: backgroundRow
         visible: window.settingsMenu
-        text: Commons.I18n.t("dock.background")
+        text: strings.t("background")
         submenu: true
         submenuBefore: window.submenuBefore
         highlighted: window.openSubmenu === "background"
@@ -1119,7 +1120,7 @@ PanelWindow {
 
       PopupMenuRow {
         visible: menu.hasEntry && menu.running
-        text: Commons.I18n.t("dock.newWindow")
+        text: strings.t("newWindow")
         onTriggered: {
           window.dock.launch(menu.item)
           window.closeMenu()
@@ -1128,7 +1129,7 @@ PanelWindow {
 
       PopupMenuRow {
         visible: menu.hasEntry
-        text: menu.item && menu.item.pinned ? Commons.I18n.t("dock.removeFromDock") : Commons.I18n.t("dock.keepInDock")
+        text: menu.item && menu.item.pinned ? strings.t("removeFromDock") : strings.t("keepInDock")
         onTriggered: {
           window.dock.setPinned(menu.item.key, !menu.item.pinned)
           window.closeMenu()
@@ -1137,7 +1138,7 @@ PanelWindow {
 
       PopupMenuRow {
         visible: menu.running
-        text: Commons.I18n.t("dock.quit")
+        text: strings.t("quit")
         onTriggered: {
           window.dock.quit(menu.item)
           window.closeMenu()
@@ -1183,7 +1184,7 @@ PanelWindow {
       width: submenu.width - submenu.contentLeftInset - submenu.contentRightInset
 
       Repeater {
-        model: [["top", Commons.I18n.t("dock.positionTop")], ["bottom", Commons.I18n.t("dock.positionBottom")], ["left", Commons.I18n.t("dock.positionLeft")], ["right", Commons.I18n.t("dock.positionRight")]]
+        model: [["top", strings.t("positionTop")], ["bottom", strings.t("positionBottom")], ["left", strings.t("positionLeft")], ["right", strings.t("positionRight")]]
 
         // Each row acts, then closes the menu: the actions read its item.
         delegate: PopupMenuRow {
@@ -1201,7 +1202,7 @@ PanelWindow {
       }
 
       Repeater {
-        model: [["dwindle", Commons.I18n.t("dock.layoutTiling")], ["floating", Commons.I18n.t("dock.layoutFloating")], ["scrolling", Commons.I18n.t("dock.layoutScrolling")]]
+        model: [["dwindle", strings.t("layoutTiling")], ["floating", strings.t("layoutFloating")], ["scrolling", strings.t("layoutScrolling")]]
 
         delegate: PopupMenuRow {
           required property var modelData
@@ -1219,7 +1220,7 @@ PanelWindow {
       }
 
       Repeater {
-        model: [["always", Commons.I18n.t("dock.visibilityAlways")], ["first-app", Commons.I18n.t("dock.visibilityFirstApp")], ["hidden", Commons.I18n.t("dock.visibilityHidden")]]
+        model: [["always", strings.t("visibilityAlways")], ["first-app", strings.t("visibilityFirstApp")], ["hidden", strings.t("visibilityHidden")]]
 
         delegate: PopupMenuRow {
           required property var modelData
@@ -1228,14 +1229,14 @@ PanelWindow {
           text: modelData[1]
           checked: !!window.dock && window.dock.visibility === modelData[0]
           onTriggered: {
-            Util.execDetached("omarchy-dock visibility " + modelData[0])
+            window.dock.setSetting("visibility", modelData[0])
             window.closeMenu()
           }
         }
       }
 
       Repeater {
-        model: [["auto", Commons.I18n.t("dock.backgroundAuto")], ["glassy", Commons.I18n.t("dock.backgroundGlassy")], ["none", Commons.I18n.t("dock.backgroundClear")]]
+        model: [["auto", strings.t("backgroundAuto")], ["glassy", strings.t("backgroundGlassy")], ["none", strings.t("backgroundClear")]]
 
         delegate: PopupMenuRow {
           required property var modelData
@@ -1244,7 +1245,7 @@ PanelWindow {
           text: modelData[1]
           checked: !!window.dock && window.dock.background === modelData[0]
           onTriggered: {
-            Util.execDetached("omarchy-dock background " + modelData[0])
+            window.dock.setSetting("background", modelData[0])
             window.closeMenu()
           }
         }

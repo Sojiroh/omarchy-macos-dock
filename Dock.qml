@@ -3,81 +3,80 @@ import Quickshell
 import Quickshell.Hyprland
 import Quickshell.Io
 import qs.Commons
-import qs.services
 import "DockModel.js" as DockModel
 
-// An app dock: pinned apps, running apps, and a grid of every app. A floating
-// workspace has no tiles to hand the apps out, so the dock is a place to find
-// them there. Tiled workspaces get it too, unless turned off. It stays out
-// on an empty workspace and hides once there is a window, and it is where
-// minimized windows wait.
+// An app dock in the manner of macOS: pinned apps, running apps, and a grid of
+// every app, on every workspace, and where minimized windows wait. It began as
+// Omarchy's built-in dock and stands apart from it: it has its own settings,
+// its own app library, its own layers and its own IPC target, so the two
+// neither share nor fight over anything.
 Item {
   id: root
 
   property var shell: null
   property var manifest: null
-  property string omarchyPath: Quickshell.env("OMARCHY_PATH")
 
-  // A cloned dock is a plugin of the user's, and the shell hands those neither
-  // its config nor its app library. So this dock reads shell.json itself, as
-  // the shell does, and keeps an app library of its own.
-  property var shellConfig: ({})
-  property var defaultsConfig: ({})
+  DockSettings { id: settings }
 
-  function parseConfig(text) {
-    try {
-      var parsed = JSON.parse(String(text || ""))
-      return Util.isPlainObject(parsed) && parsed.version === 1 ? parsed : null
-    } catch (e) {
-      return null
-    }
+  // The scripts the library runs sit beside the dock's own files.
+  AppLibrary {
+    id: library
+    sourceDir: root.manifest && root.manifest.__sourceDir ? String(root.manifest.__sourceDir) : ""
   }
-
-  // A shell.json that can be used stands in for the defaults whole.
-  function applyConfig() {
-    var defaults = root.parseConfig(defaultsFile.text()) || ({})
-    root.defaultsConfig = defaults
-    root.shellConfig = root.parseConfig(userConfigFile.text()) || defaults
-  }
-
-  FileView {
-    id: defaultsFile
-    path: root.omarchyPath + "/config/omarchy/shell.json"
-    blockLoading: true
-    watchChanges: true
-    printErrors: false
-    onLoaded: root.applyConfig()
-    onLoadFailed: root.applyConfig()
-    onFileChanged: reload()
-  }
-
-  FileView {
-    id: userConfigFile
-    path: Quickshell.env("HOME") + "/.config/omarchy/shell.json"
-    blockLoading: true
-    watchChanges: true
-    printErrors: false
-    onLoaded: root.applyConfig()
-    onLoadFailed: root.applyConfig()
-    onFileChanged: reload()
-  }
-
-  AppLibrary { id: library }
 
   readonly property var appLibrary: library
-  readonly property var dockConfig: shellConfig.dock ? shellConfig.dock : ({})
-  readonly property var defaultDockConfig: defaultsConfig.dock ? defaultsConfig.dock : ({})
+  readonly property var dockConfig: settings.values
+  readonly property var defaultDockConfig: settings.defaults
   readonly property string position: DockModel.normalizePosition(dockConfig.position)
   readonly property bool vertical: DockModel.isVertical(position)
-  readonly property string visibility: DockModel.normalizeVisibility(dockConfig.visibility, dockConfig.autohide)
-  // Auto unless set to glassy or none, or turned on or off as the
-  // backdrop it used to be.
-  readonly property string background: dockConfig.background || (dockConfig.backdrop === false ? "none" : dockConfig.backdrop === true ? "glassy" : "auto")
-  // Hyprland blurs behind the dock only while its toggle follows a dock that is
-  // turned on and may show its shelf, so whatever wrote shell.json, the shell
-  // brings it along, from its first start onwards.
-  readonly property bool blurred: background !== "none" && visibility !== "off"
-  onBlurredChanged: Util.execDetached("omarchy-dock sync-glass")
+  readonly property string visibility: DockModel.normalizeVisibility(dockConfig.visibility)
+  readonly property string background: DockModel.normalizeBackground(dockConfig.background)
+  readonly property real magnification: DockModel.normalizeMagnification(dockConfig.magnification)
+
+  // Saves a setting given as text, by the dock's menu or its IPC; says why
+  // when it cannot be one.
+  function setSetting(key, text) {
+    var parsed = DockModel.parseSetting(String(key || ""), text)
+    if (parsed.error) return "error: " + parsed.error
+    settings.set(key, parsed.value)
+    return "ok"
+  }
+
+  // Hyprland's part in how the dock looks: its layers come and go without the
+  // compositor animating them, and what is behind the shelf is blurred. The
+  // rules are named, so setting them again replaces them rather than piling
+  // up. Hyprland forgets them when it reloads its config, so they are set
+  // again after each reload. A glassy shelf also needs blur turned on at
+  // all, which Omarchy's glass helper does where the session can afford it.
+  property bool rulesApplied: false
+
+  function applyLayerRules() {
+    var lua = 'hl.layer_rule({ name = "macos-dock", match = { namespace = "^macos-dock$" }, no_anim = true, animation = "none", blur = true, ignore_alpha = 0.3 }) '
+      + 'hl.layer_rule({ name = "macos-dock-overlays", match = { namespace = "^macos-dock-(preview|apps)$" }, no_anim = true, animation = "none" })'
+    if (root.background !== "none") lua += ' pcall(function() require("default.hypr.glass")() end)'
+    layerRules.exec(["hyprctl", "eval", lua])
+  }
+
+  Process {
+    id: layerRules
+    onExited: root.rulesApplied = true
+  }
+
+  // A hyprctl that cannot be run never exits, and the dock is not kept back
+  // for it.
+  Timer {
+    interval: 500
+    running: root.settingsReady && !root.rulesApplied
+    onTriggered: root.rulesApplied = true
+  }
+
+  // The dock comes out once its settings are read and Hyprland has its rules:
+  // before the first it would start in the wrong place, and before the second
+  // its layer would be mapped without them.
+  readonly property bool ready: settings.ready && rulesApplied
+  readonly property bool settingsReady: settings.ready
+  onSettingsReadyChanged: if (settingsReady) applyLayerRules()
+  onBackgroundChanged: if (settingsReady) applyLayerRules()
 
   // A dock being dragged by its apps button: the screen it is on, the edge it
   // would land on, and its size, for the outline that previews the move.
@@ -212,8 +211,8 @@ Item {
     root.settleLaunches()
   }
 
-  // An app launched from the dock bounces until a new window of it shows up,
-  // a bar panel opens, or ten seconds pass.
+  // An app launched from the dock bounces until a new window of it shows up
+  // or ten seconds pass.
   property var launches: ({})
   readonly property int launchTimeout: 10000
 
@@ -240,14 +239,6 @@ Item {
     repeat: true
     running: Object.keys(root.launches).length > 0
     onTriggered: root.settleLaunches()
-  }
-
-  Connections {
-    target: root.shell ? root.shell.bar : null
-    ignoreUnknownSignals: true
-    function onActivePopoutChanged() {
-      if (root.shell.bar.activePopout && Object.keys(root.launches).length > 0) root.launches = ({})
-    }
   }
 
   function entryFor(item) {
@@ -371,10 +362,10 @@ Item {
     root.savePins(DockModel.pinsInOrder(root.order, pinned, root.pinnedKeys))
   }
 
-  // A reorder shows at once; the saved config catches up after.
+  // A reorder shows at once, in the order the dock already has.
   function savePins(pins) {
     root.pendingPins = pins
-    Util.execDetached("omarchy-dock pinned " + pins.map(function(id) { return Util.shellQuote(id) }).join(" "))
+    settings.set("pinned", pins)
   }
 
   function moveItem(fromIndex, toIndex) {
@@ -394,8 +385,7 @@ Item {
     if (pinned) {
       root.placeAt(key, root.shownKeys().length)
     } else {
-      root.pendingPins = root.pinnedKeys.filter(function(other) { return other !== key })
-      Util.execDetached("omarchy-dock unpin " + Util.shellQuote(key))
+      root.savePins(root.pinnedKeys.filter(function(other) { return other !== key }))
     }
   }
 
@@ -420,6 +410,15 @@ Item {
     root.readModes[workspaceId] = true
     root.pendingModes.push(workspaceId)
     root.readNextMode()
+  }
+
+  // The layout commands tell the built-in dock when a workspace's layout
+  // changes, not this one, so a workspace's layout is read again whenever
+  // the menu is about to show it.
+  function rereadMode(workspaceId) {
+    if (!(workspaceId >= 1)) return
+    delete root.readModes[workspaceId]
+    root.readMode(workspaceId)
   }
 
   function readNextMode() {
@@ -447,7 +446,6 @@ Item {
   Component.onCompleted: {
     refresh()
     syncItemModel()
-    Util.execDetached("omarchy-dock sync-glass")
   }
 
   Process {
@@ -475,7 +473,10 @@ Item {
     target: Hyprland
     function onRawEvent(event) {
       var name = event ? String(event.name) : ""
-      if (name === "configreloaded") root.refresh()
+      if (name === "configreloaded") {
+        root.refresh()
+        if (root.settingsReady) root.applyLayerRules()
+      }
       // Hyprland's window and workspace lists do not follow fullscreen on
       // their own.
       else if (name === "fullscreen") {
@@ -485,12 +486,35 @@ Item {
     }
   }
 
+  // The dock's commands: omarchy-shell sojiroh.dock <command> [args].
   ShellIpc {
-    target: "omarchy.dock"
+    target: "sojiroh.dock"
 
-    // The layout commands call this after changing a workspace's mode.
-    function refresh(): void { root.refresh() }
     function apps(): void { appGrid.toggle() }
+
+    // position, visibility, background or magnification; pinned lists the
+    // pinned desktop ids, one per line.
+    function get(key: string): string {
+      if (key === "pinned") return root.pinnedKeys.join("\n")
+      if (["position", "visibility", "background", "magnification"].indexOf(key) >= 0) return String(root[key])
+      return "error: unknown setting: " + key + " (position, visibility, background, magnification, pinned)"
+    }
+
+    function set(key: string, value: string): string { return root.setSetting(key, value) }
+
+    function pin(id: string): string {
+      var key = DockModel.normalizeId(id)
+      if (!key) return "error: a desktop id is required"
+      if (!root.isPinned(key)) root.setPinned(key, true)
+      return "ok"
+    }
+
+    function unpin(id: string): string {
+      var key = DockModel.normalizeId(id)
+      if (!key) return "error: a desktop id is required"
+      if (root.isPinned(key)) root.setPinned(key, false)
+      return "ok"
+    }
   }
 
   // An app dragged out of the app grid: the grid holds the pointer and

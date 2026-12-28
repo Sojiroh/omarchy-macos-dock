@@ -1,20 +1,22 @@
 import QtQuick
 import Quickshell
 import Quickshell.Io
-import Quickshell.Wayland
 import qs.Commons
 import "AppSearch.js" as AppSearch
 
-// Shared desktop-application library: the sorted entry list with hidden-entry
-// filtering, the icon fallback index, launch feedback, and entry removal.
-// Injected as shell.appLibrary; the menu's Apps submenu is the consumer.
+// The dock's own desktop-application library: the sorted entry list with
+// hidden-entry filtering, the icon fallback index, launching, and entry
+// removal. It is Omarchy's app library, carried by the dock because the shell
+// keeps its own from plugins, without the launch OSD: an app the dock starts
+// bounces in the dock instead.
 Item {
   id: root
 
   property string omarchyPath: Quickshell.env("OMARCHY_PATH")
-  // The shell that owns this library; launch feedback drives the OSD plugin
-  // through it in-process rather than through a spawned omarchy-shell call.
-  property var shell: null
+  // The dock's folder, where the script that scans desktop entries sits. The
+  // shell names it once the dock is created, and the scan waits for that.
+  property string sourceDir: ""
+  onSourceDirChanged: if (sourceDir) refreshDesktopEntries()
 
   property var configuredHiddenEntryIds: ({})
   property var desktopHiddenEntryIds: ({})
@@ -45,15 +47,6 @@ Item {
   // each time the app grid opens, since upgrades leave desktop entries alone.
   property var versions: ({})
   property var pendingVersions: ({})
-
-  property int launchSerial: 0
-  property int launchToplevelCount: 0
-  property var launchActiveToplevel: null
-  // True while the launch OSD is on screen. It outlives the launch that opened
-  // it: closeLaunchFeedback() normally takes it down, and its own duration
-  // (the rest of launchTimeout) dismisses it if a show lands after that close.
-  property bool launchOsdOpen: false
-  property string launchOsdMessage: ""
 
   // Emitted whenever the visible application set may have changed: desktop
   // entries appeared or vanished, or the hidden-entry filters reloaded.
@@ -117,6 +110,7 @@ Item {
   }
 
   function refreshDesktopEntries() {
+    if (!root.sourceDir) return
     if (desktopEntryScan.running) root.desktopEntryRescanQueued = true
     else desktopEntryScan.running = true
   }
@@ -132,7 +126,6 @@ Item {
   function launch(desktopId, name) {
     var id = String(desktopId || "")
     if (!id) return
-    root.beginLaunchFeedback(name)
     // A terminal app goes through Omarchy's TUI launcher, which names its
     // terminal window after the command (org.omarchy.nvim), so the dock and
     // titlebars can tell Neovim from the terminal it runs in.
@@ -271,37 +264,8 @@ Item {
 
   function desktopEntryScanCommand() {
     var desktop = [Quickshell.env("XDG_CURRENT_DESKTOP"), Quickshell.env("XDG_SESSION_DESKTOP"), Quickshell.env("DESKTOP_SESSION")].filter(function(v) { return String(v || "").length > 0 }).join(":")
-    var script = root.omarchyPath + "/shell/services/desktop-entries.sh"
-    return Util.shellQuote(script) + " " + Util.shellQuote(desktop)
-  }
-
-  function toplevelCount() {
-    try { return ToplevelManager.toplevels.values.length } catch (e) { return 0 }
-  }
-
-  function beginLaunchFeedback(name) {
-    root.launchSerial++
-    root.launchToplevelCount = root.toplevelCount()
-    root.launchActiveToplevel = ToplevelManager.activeToplevel
-    root.launchOsdMessage = name ? I18n.t("appLibrary.launching").arg(String(name)) : I18n.t("appLibrary.launchingApp")
-    launchDelay.restart()
-    launchTimeout.restart()
-  }
-
-  function closeLaunchFeedback(serial) {
-    if (serial !== root.launchSerial) return
-    launchDelay.stop()
-    launchTimeout.stop()
-    if (root.launchOsdOpen) {
-      if (root.shell) root.shell.hide("omarchy.osd")
-      root.launchOsdOpen = false
-    }
-  }
-
-  function maybeFinishLaunchFeedback() {
-    if (!launchDelay.running && !launchTimeout.running && !root.launchOsdOpen) return
-    if (root.toplevelCount() <= root.launchToplevelCount && ToplevelManager.activeToplevel === root.launchActiveToplevel) return
-    root.closeLaunchFeedback(root.launchSerial)
+    var script = root.sourceDir + "/desktop-entries.sh"
+    return "bash " + Util.shellQuote(script) + " " + Util.shellQuote(desktop)
   }
 
   QtObject {
@@ -400,43 +364,6 @@ Item {
   }
 
   Connections {
-    target: ToplevelManager.toplevels
-    function onValuesChanged() { root.maybeFinishLaunchFeedback() }
-  }
-
-  Connections {
-    target: ToplevelManager
-    function onActiveToplevelChanged() { root.maybeFinishLaunchFeedback() }
-  }
-
-  // A launch can answer with a bar panel, as Agent does before an agent is set
-  // up, and the OSD has no business over an open panel either way.
-  Connections {
-    target: root.shell ? root.shell.bar : null
-    ignoreUnknownSignals: true
-    function onActivePopoutChanged() {
-      if (root.shell.bar.activePopout) root.closeLaunchFeedback(root.launchSerial)
-    }
-  }
-
-  Timer {
-    id: launchDelay
-    interval: 2000
-    onTriggered: {
-      if (root.toplevelCount() > root.launchToplevelCount || ToplevelManager.activeToplevel !== root.launchActiveToplevel) return
-      if (!root.shell) return
-      root.launchOsdOpen = true
-      root.shell.summon("omarchy.osd", JSON.stringify({ icon: "󱓞", message: root.launchOsdMessage, duration: launchTimeout.interval - launchDelay.interval }))
-    }
-  }
-
-  Timer {
-    id: launchTimeout
-    interval: 15000
-    onTriggered: root.closeLaunchFeedback(root.launchSerial)
-  }
-
-  Connections {
     target: DesktopEntries.applications
     function onValuesChanged() {
       root.refreshDesktopEntries()
@@ -446,7 +373,7 @@ Item {
   }
 
   Component.onCompleted: {
-    desktopEntryScan.running = true
+    refreshDesktopEntries()
     iconIndexScan.running = true
   }
 }
