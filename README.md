@@ -20,9 +20,26 @@ omarchy plugin disable omarchy.dock    # the built-in dock, or you get both
 
 Turn the built-in dock off with `omarchy plugin disable`, not with `omarchy dock visibility off`: Omarchy stops minimizing windows while that says off. If this dock does not show up, run `omarchy restart shell`.
 
+## The bar button
+
+Enabling the plugin puts a dock button on the bar. A click opens a card with the dock's settings: visibility, position, background, and magnification with its size. A right click opens the app grid.
+
+```bash
+omarchy bar move sojiroh.dock --after omarchy.monitor    # put it where you like
+omarchy plugin enable sojiroh.dock right                 # add it after updating from 2.0
+```
+
+To open the card from the keyboard, bind it in `~/.config/hypr/bindings.lua`:
+
+```lua
+o.bind("SUPER + CTRL + D", "Dock settings", { panel = "sojiroh.dock" })
+```
+
+The button and the dock are one plugin, so `omarchy plugin disable sojiroh.dock` takes both away. For the dock without the button, take the `sojiroh.dock` entry out of `bar.layout` in `~/.config/omarchy/shell.json` and add `{"id": "sojiroh.dock"}` to its `plugins` list instead.
+
 ## Settings
 
-Right-click the apps button for position, visibility and background. The same and more from a terminal:
+The bar button's card, or a right-click on the dock's apps button, covers position, visibility and background. The same and more from a terminal:
 
 ```bash
 omarchy-shell sojiroh.dock set visibility hidden      # always | first-app | hidden

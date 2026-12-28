@@ -26,5 +26,8 @@
   "backgroundGlassy": "Esmerilado",
   "uninstallConfirm": "¿Quieres desinstalar %1?",
   "uninstallButton": "Desinstalar",
-  "apps": "Aplicaciones"
+  "apps": "Aplicaciones",
+  "dock": "Dock",
+  "settings": "Ajustes del Dock",
+  "magnification": "Ampliación"
 }

@@ -2,14 +2,23 @@
   "schemaVersion": 1,
   "id": "sojiroh.dock",
   "name": "macOS Dock",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "author": "Sojiroh",
   "license": "MIT",
   "description": "A dock with macOS behavior: magnification, running-app dots, name labels, a launch bounce, a divider before running-only apps, and room of its own while always out. Independent of the built-in dock.",
   "kinds": [
-    "service"
+    "service",
+    "bar-widget"
   ],
   "entryPoints": {
-    "service": "Dock.qml"
+    "service": "Dock.qml",
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Dock",
+    "description": "Opens the macOS Dock's settings; right-click for the app grid.",
+    "category": "Desktop",
+    "allowMultiple": false,
+    "defaultSection": "right"
   }
 }

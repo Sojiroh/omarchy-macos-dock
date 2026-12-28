@@ -26,5 +26,8 @@
   "backgroundGlassy": "Glassy",
   "uninstallConfirm": "Do you want to uninstall %1?",
   "uninstallButton": "Uninstall",
-  "apps": "Apps"
+  "apps": "Apps",
+  "dock": "Dock",
+  "settings": "Dock settings",
+  "magnification": "Magnification"
 }
