@@ -32,7 +32,7 @@ omarchy plugin enable sojiroh.dock right                 # add it after updating
 To open the card from the keyboard, bind it in `~/.config/hypr/bindings.lua`:
 
 ```lua
-o.bind("SUPER + CTRL + D", "Dock settings", { panel = "sojiroh.dock" })
+o.bind("SUPER + ALT + D", "Dock settings", { panel = "sojiroh.dock" })
 ```
 
 The button and the dock are one plugin, so `omarchy plugin disable sojiroh.dock` takes both away. For the dock without the button, take the `sojiroh.dock` entry out of `bar.layout` in `~/.config/omarchy/shell.json` and add `{"id": "sojiroh.dock"}` to its `plugins` list instead.
