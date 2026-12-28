@@ -4,9 +4,10 @@ import Quickshell.Io
 import qs.Commons
 
 // The dock's own settings: where it sits, when it is out, its background, how
-// far the icons grow under the pointer, and the pinned apps. They live in a
-// file of the dock's own, apart from the built-in dock's in shell.json, and a
-// change to the file, from the dock or by hand, applies at once.
+// far the icons grow under the pointer, their size and window marks, which
+// features are on, and the pinned apps. They live in a file of the dock's own,
+// apart from the built-in dock's in shell.json, and a change to the file, from
+// the dock or by hand, applies at once.
 Item {
   id: root
 
@@ -18,6 +19,20 @@ Item {
     visibility: "always",
     background: "glassy",
     magnification: 1.6,
+    iconSize: 36,
+    indicators: "dots",
+    windowPreviews: true,
+    livePreviews: true,
+    dodgeWindows: true,
+    bounce: true,
+    dragOffUnpin: true,
+    badges: true,
+    opticalNormalize: true,
+    isolateWorkspace: false,
+    separateRunning: true,
+    stacks: true,
+    scrollToCycle: true,
+    clickActiveMinimizes: false,
     pinned: ["folio", "omarchy-browser", "omarchy-terminal", "omarchy-agent", "omacalc", "omawrite", "cliamp", "Game Vibes"]
   })
 

@@ -7,12 +7,11 @@ import qs.Commons as Commons
 import qs.Ui
 import "DockModel.js" as DockModel
 
-// One screen's dock. Mapped only while this screen is on a workspace that has
-// one, so a session with the tiled dock turned off holds no live layer surface
-// and dmabuf swapchain on its tiled workspaces. Under a fullscreen window it
-// stays mapped and as it was, since the compositor keeps it out of sight:
-// mapping it again would bring the dock in several frames late on the way
-// back to a workspace that shows it.
+// One screen's dock: the apps button, the apps, and Downloads and Trash, with
+// the names, window cards and menus that stand on them. It stays mapped where
+// it hides, tucked past its edge. Under a fullscreen window it stays as it was,
+// since the compositor keeps it out of sight: mapping it again would bring the
+// dock in several frames late on the way back to a workspace that shows it.
 PanelWindow {
   id: window
   visible: window.present
@@ -60,6 +59,60 @@ PanelWindow {
     }
     return false
   }
+  // A tick of the poll below, for the overlap to be looked at again.
+  property int dodgeTick: 0
+  // Whether a window on the workspace lies over where the shelf rests with the
+  // dock out, for a floating dock to make way. It goes by that place rather
+  // than where the shelf is now, so a tucked dock does not come straight back.
+  readonly property bool windowOverlapsDock: {
+    // Read first, for this to be worked out again when windows may have moved.
+    var revision = (dock ? dock.geometryRevision : 0) + dodgeTick
+    if (!dock || dock.visibility !== "floating" || !dock.dodgeWindows || !floating || !screen) return false
+
+    var reserved = reservedEdges()
+    var width = body.width
+    var height = body.height
+    var x = position === "left" ? reserved[0]
+      : position === "right" ? screen.width - reserved[2] - width
+      : reserved[0] + (screen.width - reserved[0] - reserved[2] - width) / 2
+    var y = position === "top" ? reserved[1]
+      : position === "bottom" ? screen.height - reserved[3] - height
+      : reserved[1] + (screen.height - reserved[1] - reserved[3] - height) / 2
+    if (vertical) {
+      x += leftInset
+      width = slotSize
+    } else {
+      y += topInset + (position === "bottom" ? shelfInset : 0)
+      height = slotSize - shelfInset
+    }
+
+    // Windows are listed where they are on the whole desktop.
+    var screenX = (monitor.lastIpcObject && monitor.lastIpcObject.x) || 0
+    var screenY = (monitor.lastIpcObject && monitor.lastIpcObject.y) || 0
+    var toplevels = Hyprland.toplevels.values
+    for (var i = 0; i < toplevels.length; i++) {
+      if (!toplevels[i].workspace || toplevels[i].workspace.id !== workspaceId) continue
+      var ipc = toplevels[i].lastIpcObject
+      if (!ipc || !ipc.at || !ipc.size || ipc.hidden || ipc.mapped === false) continue
+      if (DockModel.rectsOverlap(x, y, width, height, ipc.at[0] - screenX, ipc.at[1] - screenY, ipc.size[0], ipc.size[1])) return true
+    }
+    return false
+  }
+
+  // Hyprland does not say when a window is dragged, so while one could be
+  // dragged over the dock the list is read again a few times a second.
+  Timer {
+    interval: 300
+    repeat: true
+    running: window.shown && window.dock.visibility === "floating" && window.dock.dodgeWindows && window.floating && window.occupied && !window.resizingDock
+    onTriggered: {
+      // The monitors say what is reserved, which changes as a dock that was
+      // always out gives up its room.
+      Hyprland.refreshMonitors()
+      Hyprland.refreshToplevels()
+      window.dodgeTick++
+    }
+  }
   // An auto dock is glassy once its workspace has a window, and clear on
   // the wallpaper of an empty one.
   readonly property bool glassy: !!dock && (dock.background === "glassy" || (dock.background === "auto" && occupied))
@@ -67,27 +120,41 @@ PanelWindow {
   readonly property bool shown: present && fullscreenMode < 2
   // A hidden dock waits off screen until the pointer reaches its edge, and
   // stays while the pointer, a menu, or a drag still needs it. As it comes, the
-  // dock stays out on an empty workspace, where it is the way to start
-  // something, and hides once the workspace has a window. It can also be set to
-  // stay out always or to hide always. A maximized window hides it too, so it
-  // can still be called up, unless the dock keeps room of its own.
-  readonly property bool autohide: !!dock && (dock.visibility === "hidden" || (fullscreenMode === 1 && !reserving) || (dock.visibility === "first-app" && occupied))
+  // dock stays out always. It can also be set to stay out on floating
+  // workspaces only, making way there for a window laid over it; to stay out
+  // on an empty workspace, where it is the way to start something, and hide
+  // once the workspace has a window; or to hide always. A maximized window
+  // hides it too, so it can still be called up, unless the dock keeps room of
+  // its own.
+  readonly property bool autohide: !!dock && (dock.visibility === "hidden" || (fullscreenMode === 1 && !reserving)
+    || (dock.visibility === "floating" && (!floating || windowOverlapsDock))
+    || (dock.visibility === "first-app" && occupied))
   // A dock that is always out keeps its strip of the screen to itself, as
   // macOS's does: tiled and maximized windows stop short of it. Floating
   // windows still go where they are put.
   readonly property bool reserving: !!dock && dock.visibility === "always"
-  readonly property int reserve: reserving ? gap + slotSize : 0
+  readonly property int reserve: reserving ? gap + savedIconSize + iconInset * 2 : 0
   property bool revealed: false
-  readonly property bool menuOpen: menuItem !== null || settingsMenu
-  readonly property bool tucked: autohide && !(revealed || menuOpen || dragging || movingDock || holdOpen || insertIndex >= 0)
+  readonly property bool menuOpen: menuItem !== null || settingsMenu || stackMenu !== "" || downloadsOpen
+  readonly property bool tucked: autohide && !(revealed || menuOpen || previewing || dragging || movingDock || resizingDock || holdOpen || insertIndex >= 0)
   readonly property bool contentShown: shown && !tucked
 
   readonly property int gap: Style.spacing.xs
-  readonly property int iconSize: Math.round(36 * Style.fontScale)
+  readonly property int iconSize: Math.round((dock ? dock.iconSize : DockModel.DEFAULT_ICON_SIZE) * Style.fontScale)
+  // The size saved, which the room the dock keeps and the icons' images go by,
+  // so that neither changes until a dragged divider is let go.
+  readonly property int savedIconSize: Math.round((dock ? dock.savedIconSize : DockModel.DEFAULT_ICON_SIZE) * Style.fontScale)
+  // The largest the icons can be dragged to, which the window is sized for
+  // throughout: a layer surface changing size under the pointer would jitter.
+  readonly property int maxIconSize: Math.round(DockModel.MAX_ICON_SIZE * Style.fontScale)
   // Each slot includes the gap at the screen edge. These offsets keep the
   // icons and shelf inset when the extra space comes before them.
   readonly property int iconInset: Style.spacing.md
   readonly property int slotSize: iconSize + iconInset * 2
+  readonly property int maxSlotSize: maxIconSize + iconInset * 2
+  // How far the shelf stands inside the slots, on the side away from the
+  // screen edge.
+  readonly property int shelfInset: iconInset - Style.spacing.sm
   readonly property int leftInset: position === "left" ? gap : 0
   readonly property int topInset: position === "top" ? gap : 0
   // An app that is starting bounces this far off the screen edge.
@@ -107,7 +174,7 @@ PanelWindow {
   // Where the pointer is along the dock, in the body's coordinates. It keeps
   // its last place once the pointer leaves, for the lens to close there.
   property real pointerAlong: 0
-  readonly property bool magnifying: bodyHover.hovered && contentShown && !hoverStale && !dragging && !movingDock && !menuOpen && insertIndex < 0
+  readonly property bool magnifying: bodyHover.hovered && contentShown && !hoverStale && !dragging && !movingDock && !resizingDock && !menuOpen && insertIndex < 0
   // How much the icon under the pointer has grown, eased in and out.
   property real magnify: magnifying ? maxZoom - 1 : 0
   Behavior on magnify { NumberAnimation { duration: Style.duration(150); easing.type: Easing.OutCubic } }
@@ -128,21 +195,47 @@ PanelWindow {
 
   // The slot under the pointer, whose name the label shows.
   property Item labelSlot: null
+  // The slot whose window card is up, and the running app's slot under the
+  // pointer, whose card is up or about to be. The dock stays out for either.
+  property Item previewSlot: null
+  property Item pendingSlot: null
+  readonly property bool previewing: previewSlot !== null || pendingSlot !== null
+  // How far the card stands off the icons: clear of one grown to the lens's
+  // fullest, and fixed, so it does not ride up and down as the lens breathes.
+  readonly property real previewClearance: iconSize * (maxZoom - 1) + gap * 2
   // Where the line between the pinned apps and the ones only there while
-  // they run falls, counted in apps, or -1 with only one kind in the dock.
+  // they run falls, counted in apps, or -1 with only one kind in the dock or
+  // the two not kept apart.
   readonly property int dividerIndex: {
-    var pinned = dock ? dock.pinnedCount : 0
+    var pinned = dock && dock.separateRunning ? dock.pinnedCount : 0
     return pinned > 0 && pinned < dock.items.length ? pinned : -1
   }
+  // Whether the dock ends in Downloads and Trash.
+  readonly property bool stacks: !!dock && dock.stacks
 
   Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
-  // Room inward of the dock for its menus: the tallest, the apps button's,
-  // has five rows.
-  readonly property int popupRoom: Style.spacing.popupRowHeight * 5 + Style.spacing.sm * 2 + Style.normalBorderWidth * 2 + gap * 2
+  // The most windows, and the most actions, an app's menu lists.
+  readonly property int menuListLimit: 6
+  // The widest a menu's rows get before their labels are cut short.
+  readonly property int menuMaxWidth: Style.space(280)
+  readonly property int separatorHeight: Style.spacing.xs * 2 + 1
+  // Room inward of the dock for its popups: the tallest is an app's menu, with
+  // all the windows and actions it lists and four rows under them.
+  readonly property int popupRoom: Style.spacing.popupRowHeight * (menuListLimit * 2 + 4) + separatorHeight * 2 + Style.spacing.sm * 2 + Style.normalBorderWidth * 2 + gap * 2
+  // A side dock has them beside it, so there it is their width that counts.
+  readonly property int menuRoom: menuMaxWidth + Style.spacing.sm * 2 + Style.normalBorderWidth * 2 + gap * 2
   // A submenu opens beside the menu, which a vertical dock needs the width for.
   // It is as wide as the widest choice any of the submenus holds, so none is
   // clipped by the window, and the window does not resize as one opens.
   readonly property int submenuRoom: Math.max(Style.space(140), Math.ceil(submenu.widestOf(false))) + Style.spacing.sm * 2 + Style.normalBorderWidth * 2 + gap
+  // The deepest the window card gets: two thumbnails side by side on a side
+  // dock, and otherwise two rows of them or seven of the list's under its
+  // header.
+  readonly property real previewDepth: vertical ? previewCard.frameWidth + Math.max(Style.space(192) * 2 + previewCard.gap, Style.space(320))
+    : previewCard.contentTopInset + previewCard.contentBottomInset + Style.space(22) + Style.spacing.xxs * 2 + 1 + previewCard.gap * 2
+      + Math.max(previewCard.cardHeight * 2 + previewCard.gap, previewCard.rowHeight * 7 + Style.space(2) * 6)
+  // Room inward of the dock for that card, past the slot its clearance starts in.
+  readonly property int previewRoom: dock && dock.windowPreviews ? Math.ceil(maxIconSize * (maxZoom - 1) + gap * 2 - iconInset + previewDepth) + gap : 0
   // Icons pop away from the screen edge.
   readonly property int popOrigin: position === "top" ? Item.Top
     : position === "left" ? Item.Left
@@ -155,6 +248,22 @@ PanelWindow {
   property int dropIndex: -1
   property real dragOffset: 0
   readonly property bool dragging: dragIndex >= 0
+  // How far a pinned app has been pulled off the dock, and whether that is far
+  // enough for letting go to remove it.
+  property real dragAcross: 0
+  readonly property bool removing: dragAcross > slotSize * 1.1
+  // A running app stays in the dock once removed, past the pinned ones, so
+  // only one that is not running has its place closed up.
+  property bool dragStays: false
+  readonly property bool closingUp: removing && !dragStays
+  // Whether the running app being dragged has crossed in among the pinned
+  // ones, to be kept there.
+  property bool dragPins: false
+  // The divider being dragged to resize the dock, and the saved size the drag
+  // began from.
+  property Item resizingDivider: null
+  property int resizeFrom: 0
+  readonly property bool resizingDock: resizingDivider !== null
   // Off while a drop resets the slots: they snap to where the reorder puts
   // them rather than sliding back from where they stepped aside. Set before
   // the drag state changes, so the slots never see the reset animated.
@@ -223,25 +332,30 @@ PanelWindow {
   // The bar's edge, which the dock keeps off. A hidden bar holds none.
   readonly property string barEdge: dock && dock.shell && dock.shell.bar && !dock.shell.bar.barHidden ? String(dock.shell.bar.position || "top") : ""
 
-  // Where this window sits on its screen, which a point from the app grid's
-  // fullscreen surface is given in: against its edge, clear of the space
-  // other surfaces such as the bar reserve. Hyprland lists that space as
-  // left, top, right, bottom. The room the dock keeps for itself is in there
-  // too, on its own edge, and does not move it.
-  function origin() {
+  // The space other surfaces such as the bar reserve on this screen, as
+  // Hyprland lists it: left, top, right, bottom. The room the dock keeps for
+  // itself is in there too, on its own edge, and is left out.
+  function reservedEdges() {
     var reserved = monitor && monitor.lastIpcObject && monitor.lastIpcObject.reserved ? monitor.lastIpcObject.reserved : [0, 0, 0, 0]
-    function clear(index, edge) {
+    return ["left", "top", "right", "bottom"].map(function(edge, index) {
       return Math.max(0, (reserved[index] || 0) - (window.position === edge ? window.reserve : 0))
-    }
-    var left = clear(0, "left"), top = clear(1, "top"), right = clear(2, "right"), bottom = clear(3, "bottom")
-    var x = window.position === "right" ? screen.width - right - window.width : left
-    var y = window.position === "bottom" ? screen.height - bottom - window.height : top
+    })
+  }
+
+  // Where this window sits on its screen, which a point from the app grid's
+  // fullscreen surface is given in: against its edge, clear of what is
+  // reserved.
+  function origin() {
+    var reserved = window.reservedEdges()
+    var x = window.position === "right" ? screen.width - reserved[2] - window.width : reserved[0]
+    var y = window.position === "bottom" ? screen.height - reserved[3] - window.height : reserved[1]
     return Qt.point(x, y)
   }
 
   // An app from the app grid lands where the pointer is, once it is over the
   // dock or close to it on the inward side.
   function moveExternalDrag(screenX, screenY) {
+    window.clearPreview()
     var at = window.origin()
     var point = Qt.point(screenX - at.x - body.x, screenY - at.y - body.y)
     var reach = window.slotSize
@@ -271,16 +385,32 @@ PanelWindow {
   function slotIndexAt(point) {
     var along = window.vertical ? point.y : point.x
     var first = window.slotSize
-    var count = window.dock ? window.dock.itemModel.count : 0
+    // It is pinned where it lands, so no further than the end of those.
+    var count = window.dock ? window.dock.pinnedCount : 0
     return Math.max(0, Math.min(count, Math.round((along - first) / window.slotSize)))
   }
   property var menuItem: null
+  // What the menu, or the Downloads list, stands on: a slot or a divider.
   property Item menuSlot: null
-  // The apps button's menu: where the dock sits, the layout, and when the dock
-  // is out. Each opens its choices in a submenu beside it, on hover as a menu
-  // bar's do, or on a click.
+  // Where that is along the dock, in the window.
+  readonly property real menuAlong: {
+    if (!menuSlot) return 0
+    var center = menuSlot.mapToItem(window.contentItem, menuSlot.width / 2, menuSlot.height / 2)
+    return vertical ? center.y : center.x
+  }
+  // The menu of Downloads or Trash: "downloads", "trash", or "".
+  property string stackMenu: ""
+  property bool downloadsOpen: false
+  // Emptying the Trash is asked for twice, the second time within a few
+  // seconds of the first.
+  property bool confirmingEmpty: false
+  // The dock's settings menu, from the apps button or a divider. Each of its
+  // rows opens that setting's choices in a submenu beside it, on hover as a
+  // menu bar's do, or on a click.
   property bool settingsMenu: false
   property string openSubmenu: ""
+  // The settings menu's rows, each with its submenu.
+  readonly property var submenuNames: ["position", "layout", "visibility", "background", "iconSize", "indicators", "options"]
   // Whether the submenu opens on the near side of the menu, for the rows'
   // marks to point that way.
   readonly property bool submenuBefore: submenu.x < menu.x
@@ -289,23 +419,142 @@ PanelWindow {
   onShownChanged: {
     if (shown) return
     closeMenu()
+    clearPreview()
     endMove()
-    window.revealed = false
+    window.resetRevealed()
   }
   Component.onCompleted: if (dock) dock.readMode(workspaceId)
 
+  // The card opens once the pointer has rested on a running app, and moves to
+  // the next one at once while it is up.
+  function schedulePreview(slot) {
+    if (window.menuOpen || !window.dock.windowPreviews) return
+    previewCloseTimer.stop()
+    window.pendingSlot = slot
+    if (window.previewSlot) window.previewSlot = slot
+    else previewOpenTimer.restart()
+  }
+
+  // A short grace, for the pointer to get from the icon to the card.
+  function schedulePreviewClose() {
+    previewOpenTimer.stop()
+    window.pendingSlot = null
+    previewCloseTimer.restart()
+  }
+
+  function clearPreview() {
+    previewOpenTimer.stop()
+    previewCloseTimer.stop()
+    window.pendingSlot = null
+    window.previewSlot = null
+  }
+
+  // The pointer coming onto the card or the way to it, or leaving.
+  function previewHover(hovered) {
+    if (hovered) previewCloseTimer.stop()
+    else previewCloseTimer.restart()
+  }
+
+  // The card keeps the slot it last had, to fade as it was. A card can also go
+  // with its app's slot, so the dock is let go from here.
+  onPreviewSlotChanged: {
+    if (previewSlot) previewCard.anchor = previewSlot
+    else if (autohide) hideTimer.restart()
+  }
+
+  Timer {
+    id: previewOpenTimer
+    interval: 150
+    onTriggered: window.previewSlot = window.pendingSlot
+  }
+
+  Timer {
+    id: previewCloseTimer
+    interval: 220
+    onTriggered: if (!previewCard.hovered && !bridgeHover.hovered && !window.pendingSlot) window.clearPreview()
+  }
+
+  // Whether a click just now still keeps an auto-hiding dock out: what it
+  // launched or focused can switch workspace or set the dock to hiding before
+  // the pointer has had its say. It is looked at again once that runs out.
+  function keptByClick() {
+    var left = window.dock ? window.dock.keepRevealedUntil - Date.now() : 0
+    if (left <= 0) return false
+    clickHoldTimer.interval = left
+    clickHoldTimer.restart()
+    return true
+  }
+
+  // Puts the dock away again, unless it was out under the pointer for a click.
+  function resetRevealed() {
+    window.revealed = window.keptByClick() && (window.revealed || bodyHover.hovered || edgeHover.hovered)
+  }
+
+  Timer {
+    id: clickHoldTimer
+    onTriggered: if (window.autohide) hideTimer.restart()
+  }
+
   function openMenu(item, slot) {
-    window.settingsMenu = false
-    window.menuItem = item
+    window.clearPreview()
+    window.closeMenu()
     window.menuSlot = slot
+    window.menuItem = item
   }
 
   function openSettingsMenu(slot) {
+    window.clearPreview()
+    window.closeMenu()
     if (window.dock) window.dock.rereadMode(window.workspaceId)
-    window.menuItem = null
-    window.openSubmenu = ""
-    window.settingsMenu = true
     window.menuSlot = slot
+    window.settingsMenu = true
+  }
+
+  function openStackMenu(kind, slot) {
+    window.clearPreview()
+    window.closeMenu()
+    window.menuSlot = slot
+    window.stackMenu = kind
+  }
+
+  function toggleDownloads(slot) {
+    var open = window.downloadsOpen
+    window.clearPreview()
+    window.closeMenu()
+    if (open) return
+    window.menuSlot = slot
+    window.downloadsOpen = true
+  }
+
+  function startResize(divider) {
+    window.closeMenu()
+    window.clearPreview()
+    window.resizeFrom = window.dock.savedIconSize
+    window.resizingDivider = divider
+  }
+
+  function resizeBy(delta) {
+    window.dock.liveIconSize = Math.max(DockModel.MIN_ICON_SIZE, Math.min(DockModel.MAX_ICON_SIZE, window.resizeFrom + delta / Style.fontScale))
+  }
+
+  // The pointer is most likely still on the dock, so an auto-hiding one is out
+  // until it is found not to be.
+  function endResize(canceled) {
+    if (canceled) window.dock.liveIconSize = 0
+    else window.dock.commitIconSize()
+    window.resizingDivider = null
+    if (window.autohide) {
+      window.revealed = true
+      hideTimer.restart()
+    }
+  }
+
+  // How far a slot standing still steps aside during a drag: apart from the
+  // place an app from the grid would land in, or in toward the place of one
+  // about to be removed. before: whether the slot comes ahead of that place.
+  function steppedAside(before) {
+    var shift = window.insertIndex >= 0 ? -window.slotSize / 2 : window.closingUp ? window.slotSize / 2 : 0
+    return before ? shift : -shift
   }
 
   // The layout picked here goes to the workspace the dock is on and becomes
@@ -334,20 +583,30 @@ PanelWindow {
     window.dragIndex = -1
     window.dropIndex = -1
     window.dragOffset = 0
+    window.dragAcross = 0
+    window.dragPins = false
   }
 
+  // Closes whichever popup is up: a menu or the Downloads list.
   function closeMenu() {
     window.menuItem = null
     window.settingsMenu = false
+    window.stackMenu = ""
+    window.downloadsOpen = false
+    window.confirmingEmpty = false
     window.openSubmenu = ""
     window.menuSlot = null
     if (window.autohide) hideTimer.restart()
   }
 
-  // Places the menu inward of the dock, centered on a slot.
-  function popupX(slot, popup) {
-    if (!slot) return 0
-    var center = slot.mapToItem(window.contentItem, slot.width / 2, 0).x
+  Timer {
+    interval: 4000
+    running: window.confirmingEmpty
+    onTriggered: window.confirmingEmpty = false
+  }
+
+  // Places a popup inward of the dock, centered on a point along it.
+  function popupX(center, popup) {
     if (window.position === "left") return body.x + body.width + window.gap
     if (window.position === "right") return body.x - window.gap - popup.width
     return Math.max(window.gap, Math.min(window.width - popup.width - window.gap, center - popup.width / 2))
@@ -374,9 +633,7 @@ PanelWindow {
     return Math.max(low, Math.min(high, top))
   }
 
-  function popupY(slot, popup) {
-    if (!slot) return 0
-    var center = slot.mapToItem(window.contentItem, 0, slot.height / 2).y
+  function popupY(center, popup) {
     if (window.position === "top") return body.y + body.height + window.gap
     if (window.position === "bottom") return body.y - window.gap - popup.height
     return Math.max(window.gap, Math.min(window.height - popup.height - window.gap, center - popup.height / 2))
@@ -398,8 +655,8 @@ PanelWindow {
     right: window.position !== "left"
   }
 
-  implicitWidth: window.vertical ? window.gap + window.slotSize + window.popupRoom + window.submenuRoom : 0
-  implicitHeight: window.vertical ? 0 : window.gap + window.slotSize + window.popupRoom
+  implicitWidth: window.vertical ? window.gap + window.maxSlotSize + Math.max(window.menuRoom + window.submenuRoom, window.previewRoom) : 0
+  implicitHeight: window.vertical ? 0 : window.gap + window.maxSlotSize + Math.max(window.popupRoom, window.previewRoom)
 
   mask: Region {
     item: window.contentShown ? body : null
@@ -407,16 +664,19 @@ PanelWindow {
     Region { item: window.shown && window.autohide ? edgeTrigger : null }
     Region { item: menu.visible ? menu : null }
     Region { item: submenu.visible ? submenu : null }
+    Region { item: downloadsCard.visible ? downloadsCard : null }
+    Region { item: previewCard.visible ? previewCard : null }
+    Region { item: previewBridge.visible ? previewBridge : null }
   }
 
-  onAutohideChanged: window.revealed = false
+  onAutohideChanged: window.resetRevealed()
 
   Timer {
     id: hideTimer
     // Long enough to cross a gap between the edge and the icons, no longer.
     interval: 150
     onTriggered: {
-      if (!bodyHover.hovered && !edgeHover.hovered && !window.menuOpen && !window.dragging && !window.movingDock && !window.holdOpen) window.revealed = false
+      if (!bodyHover.hovered && !edgeHover.hovered && !window.menuOpen && !window.previewing && !window.dragging && !window.movingDock && !window.resizingDock && !window.holdOpen && !window.keptByClick()) window.revealed = false
     }
   }
 
@@ -465,10 +725,9 @@ PanelWindow {
   // Along a side it is as wide as the slots: icons are as wide as they get
   // more often than as tall, and a slim shelf pinches them. Toward the screen
   // edge it reaches the slots' own edge, which leaves room under the icons
-  // for the dots of the running apps. It stretches with the icons the lens
+  // for the marks of the running apps. It stretches with the icons the lens
   // pushes apart.
   Rectangle {
-    readonly property int inset: window.iconInset - Style.spacing.sm
     readonly property int past: Style.spacing.xxs
     readonly property real startPush: window.magnify > 0 ? window.magnify * window.pushAt(-window.pointerAlong) : 0
     readonly property real endPush: window.magnify > 0 ? window.magnify * window.pushAt((window.vertical ? body.height : body.width) - window.pointerAlong) : 0
@@ -500,9 +759,9 @@ PanelWindow {
     color: Util.alpha(Commons.Color.background, 0.35)
     radius: Math.round(window.slotSize * 0.2)
     x: window.vertical ? body.x + window.leftInset : body.x - past + startPush
-    y: window.vertical ? body.y - past + startPush : body.y + window.topInset + (window.position === "bottom" ? inset : 0)
+    y: window.vertical ? body.y - past + startPush : body.y + window.topInset + (window.position === "bottom" ? window.shelfInset : 0)
     width: window.vertical ? window.slotSize : body.width + past * 2 + endPush - startPush
-    height: window.vertical ? body.height + past * 2 + endPush - startPush : window.slotSize - inset
+    height: window.vertical ? body.height + past * 2 + endPush - startPush : window.slotSize - window.shelfInset
   }
 
   Item {
@@ -594,7 +853,7 @@ PanelWindow {
       onPointChanged: {
         var at = point.position
         // A pointer that has left reports no place worth following.
-        if (hovered && !window.dragging) window.pointerAlong = window.vertical ? at.y : at.x
+        if (hovered && !window.dragging && !window.resizingDock) window.pointerAlong = window.vertical ? at.y : at.x
         if (!window.hoverStale || window.dragging) return
         if (Math.hypot(at.x - window.dropPoint.x, at.y - window.dropPoint.y) > Style.space(4)) window.hoverStale = false
       }
@@ -603,7 +862,7 @@ PanelWindow {
     Grid {
       id: slots
       anchors.centerIn: parent
-      columns: window.vertical ? 1 : appRepeater.count + 1
+      columns: window.vertical ? 1 : appRepeater.count + 1 + stackRepeater.count
 
       AppsSlot {}
 
@@ -613,22 +872,25 @@ PanelWindow {
 
         delegate: AppSlot {}
       }
+
+      Repeater {
+        id: stackRepeater
+        model: window.stacks ? ["downloads", "trash"] : []
+
+        delegate: StackSlot {}
+      }
     }
 
-    // The line between the pinned apps and those only there while they run.
-    // It stands on the boundary between their slots, pushed by the lens as
-    // the icons either side of it are, and steps out while a drag moves them.
-    Rectangle {
-      readonly property real at: (window.dividerIndex + 1) * window.slotSize
-      readonly property real push: window.magnify > 0 ? window.magnify * window.pushAt(at - window.pointerAlong) : 0
-      readonly property int inset: Style.spacing.sm
+    // Between the pinned apps and those only there while they run.
+    Divider {
+      wanted: window.dividerIndex > 0
+      slotsBefore: window.dividerIndex + 1
+    }
 
-      visible: window.dividerIndex > 0 && !window.dragging && window.insertIndex < 0
-      color: Util.alpha(Commons.Color.bar.text, 0.3)
-      x: slots.x + (window.vertical ? window.leftInset + window.iconInset + inset : at + push)
-      y: slots.y + (window.vertical ? at + push : window.topInset + window.iconInset + inset)
-      width: window.vertical ? window.iconSize - inset * 2 : 1
-      height: window.vertical ? 1 : window.iconSize - inset * 2
+    // Between the apps and Downloads and Trash.
+    Divider {
+      wanted: window.stacks
+      slotsBefore: appRepeater.count + 1
     }
   }
 
@@ -639,7 +901,8 @@ PanelWindow {
     id: nameTag
 
     property Item anchor: null
-    readonly property bool on: !!window.labelSlot && window.labelSlot.title !== "" && window.magnifying
+    // An app whose window card is up has its name on the card.
+    readonly property bool on: !!window.labelSlot && window.labelSlot !== window.previewSlot && window.labelSlot.title !== "" && window.magnifying
     readonly property var spec: Border.surfaceSpec("tooltip", "border", Commons.Color.tooltip.border, Style.normalBorderWidth)
     // How far the icon has grown inward, which the label stays clear of.
     readonly property real rise: anchor ? window.iconSize * (anchor.zoom - 1) : 0
@@ -686,13 +949,160 @@ PanelWindow {
     }
   }
 
+  // The windows of the running app the pointer rests on, inward of its icon.
+  // As it fades it keeps the app and the place it had.
+  WindowPreviews {
+    id: previewCard
+
+    property Item anchor: null
+    readonly property bool on: !!window.previewSlot
+    // The middle of the app's slot along the dock, without the lens's push,
+    // for the card to hold still while the pointer is on the icon.
+    readonly property real center: !anchor ? 0
+      : window.vertical ? body.y + slots.y + anchor.y + anchor.height / 2
+      : body.x + slots.x + anchor.x + anchor.width / 2
+
+    dock: window.dock
+    item: anchor ? anchor.modelData : null
+    title: item ? window.dock.displayNameFor(item) : ""
+    iconSource: item ? window.dock.iconFor(item) : ""
+    workspaceId: window.workspaceId
+    vertical: window.vertical
+    maxWidth: window.vertical ? window.width - window.slotSize - window.gap * 2 + window.iconInset - window.previewClearance
+      : window.width - window.gap * 2
+    open: on || opacity > 0
+    onDismissed: window.clearPreview()
+    onHoveredChanged: window.previewHover(hovered)
+
+    visible: !!anchor && opacity > 0
+    opacity: on ? 1 : 0
+    Behavior on opacity { NumberAnimation { duration: Style.duration(previewCard.on ? 150 : 100); easing.type: Easing.OutCubic } }
+
+    x: Math.round(window.position === "left" ? body.x + window.leftInset + window.iconInset + window.iconSize + window.previewClearance
+      : window.position === "right" ? body.x + window.iconInset - window.previewClearance - width
+      : Math.max(window.gap, Math.min(window.width - width - window.gap, center - width / 2)))
+    y: Math.round(window.position === "top" ? body.y + window.topInset + window.iconInset + window.iconSize + window.previewClearance
+      : window.position === "bottom" ? body.y + window.iconInset - window.previewClearance - height
+      : Math.max(window.gap, Math.min(window.height - height - window.gap, center - height / 2)))
+  }
+
+  // The strip between the dock and the card, so the pointer can cross from
+  // the icon to the card without the card closing.
+  Item {
+    id: previewBridge
+
+    visible: previewCard.on
+    x: window.position === "left" ? body.x + body.width
+      : window.position === "right" ? previewCard.x + previewCard.width
+      : previewCard.x
+    y: window.position === "top" ? body.y + body.height
+      : window.position === "bottom" ? previewCard.y + previewCard.height
+      : previewCard.y
+    width: window.position === "left" ? previewCard.x - x
+      : window.position === "right" ? body.x - x
+      : previewCard.width
+    height: window.position === "top" ? previewCard.y - y
+      : window.position === "bottom" ? body.y - y
+      : previewCard.height
+
+    HoverHandler {
+      id: bridgeHover
+      onHoveredChanged: window.previewHover(hovered)
+    }
+  }
+
+  // A few words on what a drag is doing, beside what is dragged.
+  component DragTag: BorderSurface {
+    property alias text: tagText.text
+    property alias textColor: tagText.color
+
+    width: tagText.implicitWidth + Style.spacing.controlPaddingX * 2
+    height: tagText.implicitHeight + Style.spacing.controlPaddingY * 2
+    radius: Style.cornerRadius
+    color: Commons.Color.popups.background
+    borderSpec: Border.surfaceSpec("popups", "border", Commons.Color.popups.border, Style.normalBorderWidth)
+
+    Text {
+      id: tagText
+      anchors.centerIn: parent
+      textFormat: Text.PlainText
+      color: Commons.Color.popups.text
+      font.family: Style.font.family
+      font.pixelSize: Style.font.bodySmall
+    }
+  }
+
+  // The size a divider has been dragged to, beside it.
+  DragTag {
+    id: sizeTag
+
+    readonly property Item divider: window.resizingDivider
+    // Worked out from where the divider is, which moves as the dock resizes.
+    readonly property real center: !divider ? 0
+      : window.vertical ? body.y + divider.y + divider.height / 2
+      : body.x + divider.x + divider.width / 2
+
+    visible: window.contentShown && window.resizingDock
+    text: window.dock ? Commons.I18n.formatNumber(Math.round(window.dock.iconSize)) + " px" : ""
+    x: Math.round(window.popupX(center, sizeTag))
+    y: Math.round(window.popupY(center, sizeTag))
+  }
+
+  // What letting go of a pinned app pulled off the dock does, inward of its
+  // icon.
+  DragTag {
+    // The middle of the dragged icon, in the window.
+    readonly property real along: (window.dragIndex + 1.5) * window.slotSize + window.dragOffset
+    readonly property real iconX: body.x + (window.vertical ? window.leftInset + window.iconInset + window.iconSize / 2 : along) + window.inwardX * window.dragAcross
+    readonly property real iconY: body.y + (window.vertical ? along : window.topInset + window.iconInset + window.iconSize / 2) + window.inwardY * window.dragAcross
+    // Clear of the icon, which stands a little larger while lifted.
+    readonly property real reach: window.iconSize * 0.65 + window.gap * 2
+
+    visible: window.contentShown && window.removing
+    text: strings.t("releaseToRemove")
+    textColor: Commons.Color.urgent
+    borderSpec: Border.flat(Commons.Color.urgent, Style.normalBorderWidth)
+    x: Math.round(Math.max(window.gap, Math.min(window.width - width - window.gap,
+      window.inwardX > 0 ? iconX + reach : window.inwardX < 0 ? iconX - reach - width : iconX - width / 2)))
+    y: Math.round(Math.max(window.gap, Math.min(window.height - height - window.gap,
+      window.inwardY > 0 ? iconY + reach : window.inwardY < 0 ? iconY - reach - height : iconY - height / 2)))
+  }
+
+  // The line on the boundary between two sections of the dock. It has no room
+  // of its own: it stands over the two slots, pushed by the lens as their
+  // icons are, and steps out while a drag moves them.
+  component Divider: DockDivider {
+    id: divider
+
+    property bool wanted: false
+    // How many slots come ahead of the line.
+    property int slotsBefore: 0
+    readonly property real at: slotsBefore * window.slotSize
+    readonly property real push: window.magnify > 0 ? window.magnify * window.pushAt(at - window.pointerAlong) : 0
+    readonly property int reach: Style.space(12)
+
+    // Hiding it lets go of a drag, so one cannot outlast the dock being shown.
+    visible: wanted && window.shown && !window.dragging && window.insertIndex < 0
+    edge: window.position
+    lineLength: window.iconSize - Style.spacing.sm * 2
+    x: slots.x + (window.vertical ? window.leftInset : at + push - width / 2)
+    y: slots.y + (window.vertical ? at + push - height / 2 : window.topInset)
+    width: window.vertical ? window.slotSize : reach
+    height: window.vertical ? reach : window.slotSize
+
+    onResizeStarted: window.startResize(divider)
+    onResizeMoved: function(delta) { window.resizeBy(delta) }
+    onResizeEnded: function(canceled) { window.endResize(canceled) }
+    onResetRequested: window.dock.setSetting("iconSize", String(DockModel.DEFAULT_ICON_SIZE))
+    onMenuRequested: window.openSettingsMenu(divider)
+  }
+
   component Slot: Item {
     id: slot
 
     // Only the dragged icon is lifted while a drag is on; none of the others
     // pop as it passes over them.
-    property bool hovered: mouse.containsMouse && !window.hoverStale && !window.dragging
-    property bool pressed: mouse.pressed
+    property bool hovered: mouse.containsMouse && !window.hoverStale && !window.dragging && !window.resizingDock
     property alias mouse: mouse
     // The name shown by the icon while the pointer is on it.
     property string title: ""
@@ -722,7 +1132,7 @@ PanelWindow {
   component AppsSlot: Slot {
     id: appsSlot
 
-    property real displayedShift: window.insertIndex >= 0 ? -window.slotSize / 2 : 0
+    property real displayedShift: window.steppedAside(true)
     property point pressPoint
     property bool dragged: false
 
@@ -752,6 +1162,7 @@ PanelWindow {
       if (!window.movingDock) {
         if (Math.hypot(event.x - appsSlot.pressPoint.x, event.y - appsSlot.pressPoint.y) < Style.space(6)) return
         window.closeMenu()
+        window.clearPreview()
         appsSlot.dragged = true
         window.movingDock = true
       }
@@ -793,6 +1204,7 @@ PanelWindow {
         return
       }
       window.closeMenu()
+      window.clearPreview()
       if (window.dock) window.dock.openApps()
     }
 
@@ -844,27 +1256,56 @@ PanelWindow {
     required property string key
     readonly property var modelData: window.dock ? window.dock.itemFor(key) : null
     readonly property bool launching: !!window.dock && window.dock.isLaunching(key)
+    readonly property bool urgent: !!window.dock && !!modelData && window.dock.isUrgent(modelData)
+    // Starting up, or with a window asking for attention.
+    readonly property bool calling: launching || urgent
     readonly property bool running: !!modelData && modelData.windows.length > 0
-    readonly property bool lifted: window.dragIndex === index
+    readonly property bool focused: running && modelData.windows.some(function(record) { return record.toplevel.activated })
+    // The windows the marks under the icon stand for: all of them, or with the
+    // dock keeping to one workspace, those on it or minimized to the dock.
+    readonly property var countedWindows: {
+      var windows = modelData ? modelData.windows : []
+      if (!window.dock || !window.dock.isolateWorkspace) return windows
+      return windows.filter(function(record) { return record.minimized || record.workspaceId === window.workspaceId })
+    }
+    // Whether this slot's press began the drag that is on. The drag is ended
+    // by this, as the slot's place can change under it.
+    property bool lifted: false
+    readonly property bool pinned: !!modelData && modelData.pinned
+    // How far the lifted icon has been pulled off the dock.
+    readonly property real across: lifted ? window.dragAcross : 0
     property point pressPoint
     property bool dragged: false
+    property double wheeledAt: 0
     // How high the icon is in its bounce, from 0 on the shelf to 1.
     property real bounce: 0
+    // The icon's opacity, which pulses in place of a bounce turned off.
+    property real pulse: 1
     // The dragged icon stands a little larger than the rest.
     property real lift: lifted ? 0.15 : 0
 
     Behavior on lift { NumberAnimation { duration: Style.duration(120); easing.type: Easing.OutCubic } }
 
-    title: {
-      var entry = window.dock && modelData ? window.dock.entryFor(modelData) : null
-      return entry && entry.name ? entry.name : modelData ? modelData.key : ""
+    title: window.dock && modelData ? window.dock.displayNameFor(modelData) : ""
+
+    // An app that quits or drops out before this one moves it along.
+    onIndexChanged: if (lifted) window.dragIndex = index
+    Component.onDestruction: if (lifted) window.endDrag()
+
+    onHoveredChanged: {
+      if (hovered && running) window.schedulePreview(appSlot)
+      else if (!hovered && (window.previewSlot === appSlot || window.pendingSlot === appSlot)) window.schedulePreviewClose()
     }
 
+    onRunningChanged: if (!running && (window.previewSlot === appSlot || window.pendingSlot === appSlot)) window.clearPreview()
+
     // Slots between where the dragged app was and where it would land step
-    // aside to make room; the dragged one follows the pointer.
-    readonly property real shift: window.insertIndex >= 0 ? (index >= window.insertIndex ? 1 : -1) * window.slotSize / 2
+    // aside to make room; the dragged one follows the pointer. With it about
+    // to be removed, the others close up its place instead.
+    readonly property real shift: window.insertIndex >= 0 ? window.steppedAside(index < window.insertIndex)
       : !window.dragging ? 0
       : lifted ? window.dragOffset
+      : window.closingUp ? window.steppedAside(index < window.dragIndex)
       : (window.dragIndex < index && index <= window.dropIndex) ? -window.slotSize
       : (window.dropIndex <= index && index < window.dragIndex) ? window.slotSize
       : 0
@@ -894,34 +1335,75 @@ PanelWindow {
     mouse.onPositionChanged: function(event) {
       if (!(appSlot.mouse.pressedButtons & Qt.LeftButton)) return
       var point = appSlot.bodyPoint(event)
-      var delta = window.vertical ? point.y - appSlot.pressPoint.y : point.x - appSlot.pressPoint.x
+      var dx = point.x - appSlot.pressPoint.x
+      var dy = point.y - appSlot.pressPoint.y
+      var delta = window.vertical ? dy : dx
+      // How far the pointer has gone off the screen edge, which pulls a pinned
+      // app off the dock once it is clearly meant.
+      var inward = dx * window.inwardX + dy * window.inwardY
+      var pulling = appSlot.pinned && window.dock.dragOffUnpin && inward > Style.space(16)
       // A press that wanders is a drag in the making, not a click.
-      if (Math.hypot(point.x - appSlot.pressPoint.x, point.y - appSlot.pressPoint.y) > Style.space(4)) appSlot.dragged = true
+      if (Math.hypot(dx, dy) > Style.space(4)) appSlot.dragged = true
+      // The app has left the dock with the button still down.
+      if (appSlot.index < 0) return
       if (!window.dragging) {
-        if (Math.abs(delta) < Style.space(6)) return
+        if (Math.abs(delta) < Style.space(6) && !pulling) return
         window.closeMenu()
+        window.clearPreview()
         // The landing slot first: with the dragged slot set and no landing
         // slot yet, every slot before it would count as in between and step
         // aside for a moment.
         window.dropIndex = appSlot.index
         window.dragIndex = appSlot.index
+        appSlot.lifted = true
       }
       if (!appSlot.lifted) return
       window.dragOffset = delta
-      window.dropIndex = DockModel.dropIndex(appSlot.index, delta, window.slotSize, appRepeater.count)
+      window.dragStays = appSlot.running
+      // No further than the window can draw it.
+      window.dragAcross = pulling ? Math.min(inward, (window.vertical ? window.width : window.height) - window.gap - window.slotSize) : 0
+
+      // A pinned app keeps among the pinned ones. A running one keeps among
+      // the running ones until its middle, counted in apps, crosses the
+      // divider, and only an app with a desktop entry can be kept.
+      var pinnedCount = window.dock.pinnedCount
+      if (appSlot.pinned) {
+        // A running one about to be removed goes to just past the pinned.
+        window.dropIndex = window.removing && appSlot.running ? pinnedCount - 1
+          : DockModel.dropIndex(appSlot.index, delta, window.slotSize, pinnedCount)
+        return
+      }
+      var middle = appSlot.index + 0.5 + delta / window.slotSize
+      var landing = DockModel.dropIndex(appSlot.index, delta, window.slotSize, appRepeater.count)
+      window.dragPins = pinnedCount > 0 && middle < pinnedCount && !!window.dock.entryFor(appSlot.modelData)
+      // The last half slot before the divider keeps it at the end of the
+      // pinned apps.
+      window.dropIndex = !window.dragPins ? Math.max(pinnedCount, landing)
+        : middle > pinnedCount - 0.5 ? pinnedCount
+        : landing
     }
 
     mouse.onReleased: function(event) {
       if (!appSlot.lifted) return
       window.dropPoint = appSlot.mapToItem(body, event.x, event.y)
-      var from = window.dragIndex
+      var from = appSlot.index
       var to = window.dropIndex
+      var pin = window.dragPins
+      var remove = window.removing
+      var key = appSlot.key
       appSlot.dragged = true
       window.endDrag()
-      window.dock.moveItem(from, to)
+      appSlot.lifted = false
+      if (from < 0) return
+      if (remove) window.dock.setPinned(key, false)
+      else window.dock.moveItem(from, to, pin)
     }
 
-    mouse.onCanceled: if (appSlot.lifted) window.endDrag()
+    mouse.onCanceled: {
+      if (!appSlot.lifted) return
+      window.endDrag()
+      appSlot.lifted = false
+    }
 
     mouse.onClicked: function(event) {
       // A drag ends in a release over the app, which is not a click on it.
@@ -934,54 +1416,97 @@ PanelWindow {
         return
       }
       window.closeMenu()
+      window.clearPreview()
       if (event.button === Qt.MiddleButton) window.dock.launch(appSlot.modelData)
       else window.dock.activate(appSlot.modelData)
     }
 
+    // The wheel steps through a running app's windows, one for each notch or
+    // flick rather than for each of the many events a touchpad sends.
+    mouse.onWheel: function(wheel) {
+      if (!window.dock.scrollToCycle || !appSlot.running) return
+      var delta = wheel.angleDelta.y || wheel.angleDelta.x
+      if (!delta || Date.now() - appSlot.wheeledAt < 180) return
+      appSlot.wheeledAt = Date.now()
+      window.clearPreview()
+      window.dock.cycleWindow(appSlot.modelData, delta > 0 ? -1 : 1)
+    }
+
     // Apps are drawn in full, running or not. The lens sizes and pushes the
-    // icon, and one that is starting bounces off the screen edge.
-    AppIcon {
+    // icon, and one that is starting or calling bounces off the screen edge.
+    // What goes with the icon is sized and moved along with it.
+    Item {
       x: window.leftInset + window.iconInset
       y: window.topInset + window.iconInset
       width: window.iconSize
       height: window.iconSize
-      source: window.dock && appSlot.modelData ? window.dock.iconFor(appSlot.modelData) : ""
       transform: Translate {
-        x: (window.vertical ? 0 : appSlot.displayedShift + appSlot.push) + window.inwardX * appSlot.bounce * window.bounceHeight
-        y: (window.vertical ? appSlot.displayedShift + appSlot.push : 0) + window.inwardY * appSlot.bounce * window.bounceHeight
+        x: (window.vertical ? 0 : appSlot.displayedShift + appSlot.push) + window.inwardX * (appSlot.bounce * window.bounceHeight + appSlot.across)
+        y: (window.vertical ? appSlot.displayedShift + appSlot.push : 0) + window.inwardY * (appSlot.bounce * window.bounceHeight + appSlot.across)
       }
       scale: Math.max(appSlot.zoom, 1 + appSlot.lift)
       transformOrigin: window.popOrigin
+      // Dimmed once letting go would remove the app.
+      opacity: appSlot.lifted && window.removing ? 0.6 : 1
+      Behavior on opacity { NumberAnimation { duration: Style.duration(120); easing.type: Easing.OutCubic } }
+
+      // A faint tile behind the app that has the focused window.
+      Rectangle {
+        anchors.fill: parent
+        anchors.margins: -Style.space(2)
+        radius: Math.round(window.iconSize * 0.22)
+        color: Util.alpha(Commons.Color.bar.text, 0.10)
+        visible: opacity > 0
+        opacity: appSlot.focused ? 1 : 0
+        Behavior on opacity { NumberAnimation { duration: Style.duration(150); easing.type: Easing.OutCubic } }
+      }
+
+      AppIcon {
+        anchors.fill: parent
+        source: window.dock && appSlot.modelData ? window.dock.iconFor(appSlot.modelData) : ""
+        opacity: appSlot.pulse
+      }
+
+      // On the corner away from the screen edge.
+      DockBadge {
+        readonly property real overhang: Math.round(size * 0.2)
+
+        size: Math.round(window.iconSize * 0.42 * Screen.devicePixelRatio) / Screen.devicePixelRatio
+        count: window.dock && appSlot.modelData ? window.dock.badgeCountFor(appSlot.modelData) : 0
+        x: window.position === "right" ? -overhang : parent.width - width + overhang
+        y: window.position === "top" ? parent.height - height + overhang : -overhang
+      }
     }
 
-    // A running app has a dot between its icon and the screen edge. It moves
-    // along the dock with the icon, and stays down while the icon bounces.
-    Rectangle {
-      // Snapped to device pixels, so a scaled display can use its half steps.
-      readonly property real size: Math.round(Math.max(3, window.iconSize * 0.085) * Screen.devicePixelRatio) / Screen.devicePixelRatio
+    // A running app is marked between its icon and the screen edge. The marks
+    // move along the dock with the icon, and stay down while the icon bounces.
+    RunningIndicator {
       readonly property real reach: (window.iconSize + window.iconInset) / 2
 
-      visible: appSlot.running
-      width: size
-      height: size
-      radius: size / 2
+      // An icon pulled off the dock leaves no marks behind among the others.
+      visible: appSlot.across === 0
+      style: window.dock ? window.dock.indicators : "dots"
+      count: appSlot.countedWindows.length
+      dimmed: appSlot.countedWindows.every(function(record) { return record.minimized })
+      faint: appSlot.running && appSlot.countedWindows.length === 0
+      pulsing: appSlot.launching && !appSlot.running
+      vertical: window.vertical
+      // Snapped to device pixels, so a scaled display can use its half steps.
+      unit: Math.round(Math.max(3, window.iconSize * 0.085) * Screen.devicePixelRatio) / Screen.devicePixelRatio
       color: Commons.Color.bar.text
-      opacity: 0.8
-      x: window.leftInset + window.iconInset + window.iconSize / 2 - window.inwardX * reach - size / 2
-      y: window.topInset + window.iconInset + window.iconSize / 2 - window.inwardY * reach - size / 2
+      x: window.leftInset + window.iconInset + window.iconSize / 2 - window.inwardX * reach - width / 2
+      y: window.topInset + window.iconInset + window.iconSize / 2 - window.inwardY * reach - height / 2
       transform: Translate {
         x: window.vertical ? 0 : appSlot.displayedShift + appSlot.push
         y: window.vertical ? appSlot.displayedShift + appSlot.push : 0
       }
-
-      Behavior on color { ColorAnimation { duration: Style.duration(250); easing.type: Easing.OutCubic } }
     }
 
     // The bounce rises quickly and falls as a thrown thing does. With
     // animations off the icon holds still rather than spinning through
     // zero-length steps. One cut short comes down from where it was.
     SequentialAnimation {
-      running: appSlot.launching && !Style.reduceMotion
+      running: appSlot.calling && window.dock.bounce && !Style.reduceMotion
       loops: Animation.Infinite
       onRunningChanged: {
         if (running) land.stop()
@@ -993,6 +1518,60 @@ PanelWindow {
     }
 
     NumberAnimation { id: land; target: appSlot; property: "bounce"; to: 0; duration: Style.duration(140); easing.type: Easing.InQuad }
+
+    // With bouncing turned off, the icon fades down and back instead.
+    SequentialAnimation {
+      running: appSlot.calling && !window.dock.bounce && !Style.reduceMotion
+      loops: Animation.Infinite
+      onRunningChanged: if (!running) appSlot.pulse = 1
+
+      NumberAnimation { target: appSlot; property: "pulse"; to: 0.55; duration: Style.duration(450); easing.type: Easing.InOutSine }
+      NumberAnimation { target: appSlot; property: "pulse"; to: 1; duration: Style.duration(450); easing.type: Easing.InOutSine }
+    }
+  }
+
+  // Downloads or Trash, at the end of the dock: under the lens like any icon,
+  // but with no windows to show and no place to be dragged to.
+  component StackSlot: Slot {
+    id: stackSlot
+
+    required property string modelData
+    readonly property bool downloads: modelData === "downloads"
+    property real displayedShift: window.steppedAside(false)
+
+    title: strings.t(modelData)
+
+    Behavior on displayedShift {
+      enabled: window.animateShifts
+      NumberAnimation { duration: Style.duration(150); easing.type: Easing.Bezier; easing.bezierCurve: Style.easeOut }
+    }
+
+    mouse.onClicked: function(event) {
+      if (event.button === Qt.RightButton) {
+        window.openStackMenu(stackSlot.modelData, stackSlot)
+      } else if (stackSlot.downloads && event.button === Qt.LeftButton) {
+        window.toggleDownloads(stackSlot)
+      } else if (stackSlot.downloads || event.button === Qt.LeftButton) {
+        window.closeMenu()
+        window.clearPreview()
+        if (stackSlot.downloads) window.dock.stackModel.openDownloadsFolder()
+        else window.dock.stackModel.openTrash()
+      }
+    }
+
+    AppIcon {
+      x: window.leftInset + window.iconInset
+      y: window.topInset + window.iconInset
+      width: window.iconSize
+      height: window.iconSize
+      source: stackSlot.downloads ? window.dock.stackModel.downloadsIcon : window.dock.stackModel.trashIcon
+      scale: stackSlot.zoom
+      transformOrigin: window.popOrigin
+      transform: Translate {
+        x: window.vertical ? 0 : stackSlot.displayedShift + stackSlot.push
+        y: window.vertical ? stackSlot.displayedShift + stackSlot.push : 0
+      }
+    }
   }
 
   // A theme switch redraws Omarchy's app icons. The icon on screen stays until
@@ -1018,9 +1597,12 @@ PanelWindow {
     }
     Component.onCompleted: current.source = appIcon.source
 
+    // Each image is evened out by its own art's size, under whatever scale the
+    // lens gives the icon as a whole.
     Image {
       id: previous
       anchors.fill: parent
+      scale: window.dock ? window.dock.opticalScaleFor(source) : 1
       sourceSize: current.sourceSize
       fillMode: Image.PreserveAspectFit
       asynchronous: true
@@ -1031,8 +1613,12 @@ PanelWindow {
     Image {
       id: current
       anchors.fill: parent
-      // Large enough to stay sharp at the lens's fullest, on this screen.
-      sourceSize: Qt.size(Math.ceil(window.iconSize * window.maxZoom * Screen.devicePixelRatio), Math.ceil(window.iconSize * window.maxZoom * Screen.devicePixelRatio))
+      scale: window.dock ? window.dock.opticalScaleFor(source) : 1
+      // Large enough to stay sharp at the lens's fullest, on this screen. Drawn
+      // again only for a saved size, and kept up while it is, so a drag of a
+      // divider does not blank the icons.
+      sourceSize: Qt.size(Math.ceil(window.savedIconSize * window.maxZoom * Screen.devicePixelRatio), Math.ceil(window.savedIconSize * window.maxZoom * Screen.devicePixelRatio))
+      retainWhileLoading: true
       fillMode: Image.PreserveAspectFit
       asynchronous: true
       smooth: true
@@ -1051,22 +1637,90 @@ PanelWindow {
     }
   }
 
+  // A menu row for a label that can run long, such as a window's title: cut
+  // short with an ellipsis where a plain row would let it run past the menu.
+  component TitleRow: PopupMenuRow {
+    id: titleRow
+
+    property string caption: ""
+    property color captionColor: Commons.Color.popups.text
+    // The width the whole label asks for, as contentWidth is for a plain row.
+    readonly property real labelWidth: captionText.implicitWidth + Style.spacing.controlPaddingX * 3 + Style.font.body
+
+    Text {
+      id: captionText
+      anchors.verticalCenter: parent.verticalCenter
+      anchors.left: parent.left
+      anchors.leftMargin: Style.spacing.controlPaddingX
+      anchors.right: parent.right
+      anchors.rightMargin: Style.spacing.controlPaddingX * 2 + Style.font.body
+      textFormat: Text.PlainText
+      text: titleRow.caption
+      elide: Text.ElideRight
+      color: titleRow.captionColor
+      font.family: Style.font.family
+      font.pixelSize: Style.font.body
+    }
+  }
+
+  component Separator: Item {
+    width: parent ? parent.width : 0
+    height: window.separatorHeight
+
+    Rectangle {
+      anchors.centerIn: parent
+      width: parent.width
+      height: 1
+      color: Util.alpha(Commons.Color.popups.border, 0.45)
+    }
+  }
+
   BorderSurface {
     id: menu
 
-    readonly property var item: window.menuItem
+    // The app as it is now, since its windows come and go under an open menu.
+    readonly property var item: window.menuItem ? window.dock.itemFor(window.menuItem.key) : null
     readonly property bool hasEntry: !!item && !!window.dock && !!window.dock.entryFor(item)
-    readonly property bool running: !!item && item.windows.length > 0
+    readonly property var windows: item ? item.windows : []
+    readonly property bool running: windows.length > 0
+    readonly property int unminimized: windows.filter(function(record) { return !record.minimized }).length
+    readonly property var actions: item ? window.dock.actionsFor(item).slice(0, window.menuListLimit) : []
 
-    visible: window.contentShown && (!!item || window.settingsMenu)
-    width: Math.max(Style.space(140), menuColumn.implicitWidth) + padding * 2
-    height: menuColumn.implicitHeight + padding * 2
-    x: window.popupX(window.menuSlot, menu)
-    y: window.popupY(window.menuSlot, menu)
+    onItemChanged: if (!item && window.menuItem) window.closeMenu()
+
+    // The widest row showing, which a title or a translation can make wider
+    // than a menu usually is.
+    function widestRow() {
+      var width = 0
+      for (var i = 0; i < menuColumn.children.length; i++) {
+        var row = menuColumn.children[i]
+        // A row that cuts its label short says what the whole of it takes.
+        if (row.visible) width = Math.max(width, row.labelWidth || row.contentWidth || 0)
+      }
+      return width
+    }
+
+    visible: window.contentShown && (!!item || window.settingsMenu || window.stackMenu !== "")
+    width: Math.max(Style.space(140), Math.min(window.menuMaxWidth, Math.ceil(widestRow()))) + contentLeftInset + contentRightInset
+    height: menuColumn.implicitHeight + contentTopInset + contentBottomInset
+    x: window.popupX(window.menuAlong, menu)
+    y: window.popupY(window.menuAlong, menu)
     radius: Style.cornerRadius
     color: Commons.Color.popups.background
     borderSpec: Border.surfaceSpec("popups", "border", Commons.Color.popups.border, Style.normalBorderWidth)
     padding: Style.spacing.sm
+
+    // Keyed on the windows and actions themselves, so a rebuilt item keeps the
+    // rows it has, and the one under the pointer stays lit.
+    ScriptModel {
+      id: menuWindows
+      values: menu.windows.slice(0, window.menuListLimit).map(function(record) { return record.toplevel })
+    }
+
+    ScriptModel {
+      id: menuActions
+      values: menu.actions
+    }
 
     Column {
       id: menuColumn
@@ -1074,55 +1728,72 @@ PanelWindow {
       y: menu.contentTopInset
       width: menu.width - menu.contentLeftInset - menu.contentRightInset
 
-      PopupMenuRow {
-        id: positionRow
-        visible: window.settingsMenu
-        text: strings.t("position")
-        submenu: true
-        submenuBefore: window.submenuBefore
-        highlighted: window.openSubmenu === "position"
-        onHoveredChanged: if (hovered) window.openSubmenu = "position"
-        onTriggered: window.openSubmenu = "position"
+      Repeater {
+        id: settingRows
+        model: window.submenuNames
+
+        delegate: PopupMenuRow {
+          required property string modelData
+
+          visible: window.settingsMenu
+          text: strings.t(modelData)
+          submenu: true
+          submenuBefore: window.submenuBefore
+          highlighted: window.openSubmenu === modelData
+          onHoveredChanged: if (hovered) window.openSubmenu = modelData
+          onTriggered: window.openSubmenu = modelData
+        }
       }
 
-      PopupMenuRow {
-        id: layoutRow
-        visible: window.settingsMenu
-        text: strings.t("layout")
-        submenu: true
-        submenuBefore: window.submenuBefore
-        highlighted: window.openSubmenu === "layout"
-        onHoveredChanged: if (hovered) window.openSubmenu = "layout"
-        onTriggered: window.openSubmenu = "layout"
+      Repeater {
+        model: menuWindows
+
+        delegate: TitleRow {
+          required property var modelData
+          readonly property var record: menu.windows.find(function(record) { return record.toplevel === modelData })
+
+          caption: modelData.title || window.dock.displayNameFor(menu.item)
+          captionColor: record && record.minimized ? Commons.Color.muted : Commons.Color.popups.text
+          checked: modelData.activated
+          onTriggered: {
+            window.dock.bringForward(record)
+            window.closeMenu()
+          }
+        }
       }
 
-      PopupMenuRow {
-        id: visibilityRow
-        visible: window.settingsMenu
-        text: strings.t("visibility")
-        submenu: true
-        submenuBefore: window.submenuBefore
-        highlighted: window.openSubmenu === "visibility"
-        onHoveredChanged: if (hovered) window.openSubmenu = "visibility"
-        onTriggered: window.openSubmenu = "visibility"
+      Separator { visible: menu.running }
+
+      Repeater {
+        model: menuActions
+
+        delegate: TitleRow {
+          required property var modelData
+
+          caption: modelData.name
+          onTriggered: {
+            window.dock.runAction(modelData)
+            window.closeMenu()
+          }
+        }
       }
 
-      PopupMenuRow {
-        id: backgroundRow
-        visible: window.settingsMenu
-        text: strings.t("background")
-        submenu: true
-        submenuBefore: window.submenuBefore
-        highlighted: window.openSubmenu === "background"
-        onHoveredChanged: if (hovered) window.openSubmenu = "background"
-        onTriggered: window.openSubmenu = "background"
-      }
+      Separator { visible: menu.actions.length > 0 }
 
       PopupMenuRow {
         visible: menu.hasEntry && menu.running
         text: strings.t("newWindow")
         onTriggered: {
           window.dock.launch(menu.item)
+          window.closeMenu()
+        }
+      }
+
+      PopupMenuRow {
+        visible: menu.unminimized > 0
+        text: menu.unminimized === 1 ? strings.t("minimize") : strings.t("minimizeAll")
+        onTriggered: {
+          window.dock.minimizeAll(menu.item)
           window.closeMenu()
         }
       }
@@ -1144,6 +1815,66 @@ PanelWindow {
           window.closeMenu()
         }
       }
+
+      PopupMenuRow {
+        visible: window.stackMenu === "downloads"
+        text: strings.t("openDownloads")
+        onTriggered: {
+          window.dock.stackModel.openDownloadsFolder()
+          window.closeMenu()
+        }
+      }
+
+      PopupMenuRow {
+        visible: window.stackMenu === "downloads"
+        text: strings.t("refresh")
+        onTriggered: {
+          window.dock.stackModel.refresh()
+          window.closeMenu()
+        }
+      }
+
+      PopupMenuRow {
+        visible: window.stackMenu === "trash"
+        text: strings.t("openTrash")
+        onTriggered: {
+          window.dock.stackModel.openTrash()
+          window.closeMenu()
+        }
+      }
+
+      TitleRow {
+        visible: window.stackMenu === "trash" && window.dock.stackModel.trashCount > 0
+        highlighted: window.confirmingEmpty
+        caption: window.confirmingEmpty
+          ? strings.tn("emptyTrashConfirm", window.dock.stackModel.trashCount).arg(Commons.I18n.formatNumber(window.dock.stackModel.trashCount))
+          : strings.t("emptyTrash")
+        onTriggered: {
+          if (!window.confirmingEmpty) {
+            window.confirmingEmpty = true
+            return
+          }
+          window.dock.stackModel.emptyTrash()
+          window.closeMenu()
+        }
+      }
+
+      Text {
+        readonly property real labelWidth: implicitWidth
+
+        visible: window.stackMenu === "trash" && window.dock.stackModel.trashError !== ""
+        width: parent.width
+        height: Style.spacing.popupRowHeight
+        leftPadding: Style.spacing.controlPaddingX
+        rightPadding: Style.spacing.controlPaddingX
+        verticalAlignment: Text.AlignVCenter
+        textFormat: Text.PlainText
+        text: strings.t("emptyTrashFailed")
+        elide: Text.ElideRight
+        color: Commons.Color.urgent
+        font.family: Style.font.family
+        font.pixelSize: Style.font.bodySmall
+      }
     }
   }
 
@@ -1161,11 +1892,7 @@ PanelWindow {
       }
       return width
     }
-    readonly property Item row: window.openSubmenu === "position" ? positionRow
-      : window.openSubmenu === "layout" ? layoutRow
-      : window.openSubmenu === "visibility" ? visibilityRow
-      : window.openSubmenu === "background" ? backgroundRow
-      : null
+    readonly property Item row: settingRows.itemAt(window.submenuNames.indexOf(window.openSubmenu))
 
     visible: menu.visible && window.settingsMenu && !!row
     width: Math.max(Style.space(140), Math.ceil(widestOf(true))) + padding * 2
@@ -1220,7 +1947,7 @@ PanelWindow {
       }
 
       Repeater {
-        model: [["always", strings.t("visibilityAlways")], ["first-app", strings.t("visibilityFirstApp")], ["hidden", strings.t("visibilityHidden")]]
+        model: [["always", strings.t("visibilityAlways")], ["floating", strings.t("visibilityFloating")], ["first-app", strings.t("visibilityFirstApp")], ["hidden", strings.t("visibilityHidden")]]
 
         delegate: PopupMenuRow {
           required property var modelData
@@ -1250,6 +1977,78 @@ PanelWindow {
           }
         }
       }
+
+      // The named sizes, in the order of the model's presets.
+      Repeater {
+        model: [strings.t("iconSizeSmall"), strings.t("iconSizeMedium"), strings.t("iconSizeLarge"), strings.t("iconSizeExtraLarge")]
+
+        delegate: PopupMenuRow {
+          required property string modelData
+          required property int index
+
+          visible: window.openSubmenu === "iconSize"
+          text: modelData
+          checked: !!window.dock && window.dock.savedIconSize === DockModel.ICON_SIZE_PRESETS[index]
+          onTriggered: {
+            window.dock.setSetting("iconSize", String(DockModel.ICON_SIZE_PRESETS[index]))
+            window.closeMenu()
+          }
+        }
+      }
+
+      // A size dragged to, when it is none of those.
+      PopupMenuRow {
+        visible: window.openSubmenu === "iconSize" && DockModel.ICON_SIZE_PRESETS.indexOf(window.dock.savedIconSize) < 0
+        text: window.dock ? strings.t("iconSizeCustom").arg(Commons.I18n.formatNumber(window.dock.savedIconSize)) : ""
+        checked: true
+        onTriggered: window.closeMenu()
+      }
+
+      Repeater {
+        model: [["dots", strings.t("indicatorsDots")], ["dashes", strings.t("indicatorsDashes")], ["single", strings.t("indicatorsSingle")]]
+
+        delegate: PopupMenuRow {
+          required property var modelData
+
+          visible: window.openSubmenu === "indicators"
+          text: modelData[1]
+          checked: !!window.dock && window.dock.indicators === modelData[0]
+          onTriggered: {
+            window.dock.setSetting("indicators", modelData[0])
+            window.closeMenu()
+          }
+        }
+      }
+
+      // The menu stays for these, as several may be switched in one visit.
+      Repeater {
+        model: Object.keys(DockModel.FLAGS)
+
+        delegate: PopupMenuRow {
+          required property string modelData
+
+          visible: window.openSubmenu === "options"
+          text: strings.t("option" + modelData.charAt(0).toUpperCase() + modelData.slice(1))
+          checked: !!window.dock && window.dock[modelData]
+          onTriggered: window.dock.toggleSetting(modelData)
+        }
+      }
+    }
+  }
+
+  // The newest downloads, standing on their slot as a menu does.
+  Loader {
+    id: downloadsCard
+
+    active: window.downloadsOpen
+    visible: active && window.contentShown
+    x: window.popupX(window.menuAlong, downloadsCard)
+    y: window.popupY(window.menuAlong, downloadsCard)
+
+    sourceComponent: DownloadsPopover {
+      stacks: window.dock.stackModel
+      open: true
+      onDismissed: window.closeMenu()
     }
   }
 }

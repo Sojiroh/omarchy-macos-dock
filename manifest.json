@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "sojiroh.dock",
   "name": "macOS Dock",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "author": "Sojiroh",
   "license": "MIT",
-  "description": "A dock with macOS behavior: magnification, running-app dots, name labels, a launch bounce, a divider before running-only apps, and room of its own while always out. Independent of the built-in dock.",
+  "description": "A resizable dock with macOS behavior: magnification, live window previews, running indicators and badges, and Downloads and Trash, independent of the built-in dock.",
   "kinds": [
     "service",
     "bar-widget"

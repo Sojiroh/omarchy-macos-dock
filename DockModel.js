@@ -8,9 +8,10 @@ function normalizePosition(value) {
   return POSITIONS.indexOf(position) >= 0 ? position : "bottom"
 }
 
-// When the dock is out: always, until the workspace has a window, or only
-// while the pointer is at its edge.
-var VISIBILITIES = ["always", "first-app", "hidden"]
+// When the dock is out: always; floating, which keeps it out on floating
+// workspaces and auto-hides it on tiled and scrolling ones; until the
+// workspace has a window; or only while the pointer is at its edge.
+var VISIBILITIES = ["always", "floating", "first-app", "hidden"]
 
 function normalizeVisibility(value) {
   var visibility = String(value || "").trim().toLowerCase()
@@ -36,11 +37,59 @@ function normalizeMagnification(value) {
   return zoom >= 1 ? Math.min(MAX_MAGNIFICATION, zoom) : DEFAULT_MAGNIFICATION
 }
 
+// How big the icons stand, in pixels before the font scale, and the sizes the
+// menu offers by name: small, medium, large and extra large.
+var MIN_ICON_SIZE = 24
+var MAX_ICON_SIZE = 72
+var DEFAULT_ICON_SIZE = 36
+var ICON_SIZE_PRESETS = [28, 36, 46, 56]
+
+// A size out of range is a typo rather than a wish for the nearest limit.
+function normalizeIconSize(value) {
+  return typeof value === "number" && value >= MIN_ICON_SIZE && value <= MAX_ICON_SIZE
+    ? Math.round(value) : DEFAULT_ICON_SIZE
+}
+
+// How an app's windows are marked: a dot or a dash for each, or one dot for
+// the app however many it has.
+var INDICATORS = ["dots", "dashes", "single"]
+
+function normalizeIndicators(value) {
+  var indicators = String(value || "").trim().toLowerCase()
+  return INDICATORS.indexOf(indicators) >= 0 ? indicators : "dots"
+}
+
+// The settings that are only on or off, with what each is until set.
+var FLAGS = {
+  windowPreviews: true,
+  livePreviews: true,
+  dodgeWindows: true,
+  bounce: true,
+  dragOffUnpin: true,
+  badges: true,
+  opticalNormalize: true,
+  isolateWorkspace: false,
+  separateRunning: true,
+  stacks: true,
+  scrollToCycle: true,
+  clickActiveMinimizes: false
+}
+
+// Only a real boolean counts: a hand-written "false" in quotes would otherwise
+// read as on.
+function normalizeFlag(key, value) {
+  return typeof value === "boolean" ? value : FLAGS[key]
+}
+
+// Every setting that takes a single value, which leaves out the pins.
+var SETTINGS = ["position", "visibility", "background", "magnification", "iconSize", "indicators"]
+  .concat(Object.keys(FLAGS))
+
 // A setting given as text, the way a command gives it: the value to save, or
 // why it cannot be one.
 function parseSetting(key, text) {
   var value = String(text === undefined || text === null ? "" : text).trim().toLowerCase()
-  var choices = { position: POSITIONS, visibility: VISIBILITIES, background: BACKGROUNDS }[key]
+  var choices = { position: POSITIONS, visibility: VISIBILITIES, background: BACKGROUNDS, indicators: INDICATORS }[key]
   if (choices)
     return choices.indexOf(value) >= 0 ? { value: value } : { error: key + " must be one of: " + choices.join(", ") }
   if (key === "magnification") {
@@ -48,7 +97,17 @@ function parseSetting(key, text) {
     return zoom >= 1 && zoom <= MAX_MAGNIFICATION ? { value: zoom }
       : { error: "magnification must be a number from 1 (off) to " + MAX_MAGNIFICATION }
   }
-  return { error: "unknown setting: " + key + " (position, visibility, background, magnification)" }
+  if (key === "iconSize") {
+    var size = Number(value)
+    return size >= MIN_ICON_SIZE && size <= MAX_ICON_SIZE ? { value: Math.round(size) }
+      : { error: "iconSize must be a number from " + MIN_ICON_SIZE + " to " + MAX_ICON_SIZE }
+  }
+  if (FLAGS.hasOwnProperty(key)) {
+    if (["on", "true", "yes", "1"].indexOf(value) >= 0) return { value: true }
+    if (["off", "false", "no", "0"].indexOf(value) >= 0) return { value: false }
+    return { error: key + " must be on or off" }
+  }
+  return { error: "unknown setting: " + key + " (" + SETTINGS.join(", ") + ")" }
 }
 
 // The screen edge a point is closest to, for the dock dragged by its apps
@@ -261,6 +320,18 @@ function orderWithKeyAt(order, key, index) {
   return keys
 }
 
+// The order with key moved to a slot counted among the shown keys only, once
+// key has left its own: it goes before the shown app now in that slot, or past
+// the last one, and the apps not shown keep their places.
+function orderWithKeyAmong(order, shown, key, index) {
+  var visible = (shown || []).filter(function(other) { return other !== key })
+  if (visible.length === 0) return order.indexOf(key) >= 0 ? order.slice() : order.concat([key])
+  var slot = Math.max(0, Math.min(visible.length, index))
+  var rest = order.filter(function(other) { return other !== key })
+  var position = slot < visible.length ? rest.indexOf(visible[slot]) : rest.indexOf(visible[slot - 1]) + 1
+  return orderWithKeyAt(order, key, position)
+}
+
 // Where a dragged icon lands: its own slot moved by however many slots the
 // pointer has travelled, kept within the dock.
 function dropIndex(fromIndex, offset, slotSize, count) {
@@ -278,6 +349,13 @@ function pinsInOrder(order, pinned, allPinned) {
     if (result.indexOf(allPinned[i]) === -1 && (order || []).indexOf(allPinned[i]) === -1) result.push(allPinned[i])
   }
   return result
+}
+
+// The marks under an app's icon: one for each window up to four, past which
+// they stop being countable, or just one in the single style.
+function indicatorCount(style, windowCount) {
+  if (style === "single") return windowCount > 0 ? 1 : 0
+  return Math.min(Math.max(0, windowCount), 4)
 }
 
 // The window a click on an app brings forward. Windows on the workspace in
@@ -304,6 +382,29 @@ function pickWindow(windows, workspaceId) {
 }
 
 
+// The window the wheel steps to from the focused one, forward or with a step
+// below zero back. The order does not depend on the workspace in front of the
+// user, which changes with the focus and would keep some windows out of reach:
+// by workspace, with the minimized ones last. With none focused it starts at
+// the first, or going back at the last.
+function cycleWindow(windows, step) {
+  var list = windows || []
+  if (list.length === 0) return -1
+
+  var order = list.map(function(window, index) { return index })
+  order.sort(function(a, b) {
+    return !!list[a].minimized - !!list[b].minimized
+      || (list[a].minimized ? 0 : list[a].workspaceId - list[b].workspaceId)
+      || a - b
+  })
+
+  var direction = step < 0 ? -1 : 1
+  for (var i = 0; i < order.length; i++) {
+    if (list[order[i]].activated) return order[(i + direction + order.length) % order.length]
+  }
+  return order[direction < 0 ? order.length - 1 : 0]
+}
+
 // The window a click on the app brings forward, or -1 to launch it instead.
 // The mode is the app's X-Omarchy-Dock-Click: "new" launches, since each
 // window is wanted fresh, and "workspace" brings back a window only from the
@@ -322,12 +423,50 @@ function pickClickWindow(mode, windows, workspaceId) {
   return picked < 0 ? -1 : candidates[picked]
 }
 
+// The items for a dock that keeps to one workspace: the pins, and the apps
+// with a window there or a minimized one, since the dock is the only way back
+// to it. Without a regular workspace to keep to, all of them stay.
+function isolateItems(items, workspaceId) {
+  if (workspaceId < 1) return items
+  return items.filter(function(item) {
+    return item.pinned || item.windows.some(function(window) {
+      return window.minimized === true || window.workspaceId === workspaceId
+    })
+  })
+}
+
+// Whether two rectangles overlap enough to matter. A window that only touches
+// the dock, or laps it by a pixel or two of rounding, is not in its way.
+function rectsOverlap(ax, ay, aw, ah, bx, by, bw, bh) {
+  return Math.min(ax + aw, bx + bw) - Math.max(ax, bx) > 2
+    && Math.min(ay + ah, by + bh) - Math.max(ay, by) > 2
+}
+
+// A readable name for an app with no desktop entry, from the last part of its
+// reverse-DNS id: nvim for org.omarchy.nvim.
+function fallbackName(key) {
+  var id = String(key || "")
+  var name = id.slice(id.lastIndexOf(".") + 1).replace(/[-_]+/g, " ").trim()
+  return name.charAt(0).toUpperCase() + name.slice(1)
+}
+
 if (typeof module !== "undefined") {
   module.exports = {
     normalizePosition: normalizePosition,
     normalizeVisibility: normalizeVisibility,
     normalizeBackground: normalizeBackground,
     normalizeMagnification: normalizeMagnification,
+    VISIBILITIES: VISIBILITIES,
+    MIN_ICON_SIZE: MIN_ICON_SIZE,
+    MAX_ICON_SIZE: MAX_ICON_SIZE,
+    DEFAULT_ICON_SIZE: DEFAULT_ICON_SIZE,
+    ICON_SIZE_PRESETS: ICON_SIZE_PRESETS,
+    normalizeIconSize: normalizeIconSize,
+    INDICATORS: INDICATORS,
+    normalizeIndicators: normalizeIndicators,
+    FLAGS: FLAGS,
+    normalizeFlag: normalizeFlag,
+    SETTINGS: SETTINGS,
     parseSetting: parseSetting,
     isVertical: isVertical,
     nearestEdge: nearestEdge,
@@ -344,9 +483,15 @@ if (typeof module !== "undefined") {
     pinnedFirst: pinnedFirst,
     orderKeepsPins: orderKeepsPins,
     orderWithKeyAt: orderWithKeyAt,
+    orderWithKeyAmong: orderWithKeyAmong,
     dropIndex: dropIndex,
     pinsInOrder: pinsInOrder,
+    indicatorCount: indicatorCount,
     pickWindow: pickWindow,
-    pickClickWindow: pickClickWindow
+    cycleWindow: cycleWindow,
+    pickClickWindow: pickClickWindow,
+    isolateItems: isolateItems,
+    rectsOverlap: rectsOverlap,
+    fallbackName: fallbackName
   }
 }
