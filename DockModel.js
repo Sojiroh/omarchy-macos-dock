@@ -201,6 +201,15 @@ function orderItems(items, order) {
   return result
 }
 
+// The items with the pinned apps first and those only there while they run
+// after, each group in the order it had, so one line can part the two.
+function pinnedFirst(items) {
+  var pinned = []
+  var running = []
+  for (var i = 0; i < (items || []).length; i++) (items[i].pinned ? pinned : running).push(items[i])
+  return pinned.concat(running)
+}
+
 // Whether the session order still shows the pins in the order they are saved
 // in. Pins set from outside the dock, such as a reset to the defaults, can
 // disagree with it.
@@ -297,6 +306,7 @@ if (typeof module !== "undefined") {
     standInKey: standInKey,
     buildItems: buildItems,
     orderItems: orderItems,
+    pinnedFirst: pinnedFirst,
     orderKeepsPins: orderKeepsPins,
     orderWithKeyAt: orderWithKeyAt,
     dropIndex: dropIndex,

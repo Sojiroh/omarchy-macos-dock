@@ -69,9 +69,14 @@ PanelWindow {
   // stays while the pointer, a menu, or a drag still needs it. As it comes, the
   // dock stays out on an empty workspace, where it is the way to start
   // something, and hides once the workspace has a window. It can also be set to
-  // stay out always or to hide always. A maximized window hides it either way,
-  // so it can still be called up.
-  readonly property bool autohide: !!dock && (dock.visibility === "hidden" || fullscreenMode === 1 || (dock.visibility === "first-app" && occupied))
+  // stay out always or to hide always. A maximized window hides it too, so it
+  // can still be called up, unless the dock keeps room of its own.
+  readonly property bool autohide: !!dock && (dock.visibility === "hidden" || (fullscreenMode === 1 && !reserving) || (dock.visibility === "first-app" && occupied))
+  // A dock that is always out keeps its strip of the screen to itself, as
+  // macOS's does: tiled and maximized windows stop short of it. Floating
+  // windows still go where they are put.
+  readonly property bool reserving: !!dock && dock.visibility === "always"
+  readonly property int reserve: reserving ? gap + slotSize : 0
   property bool revealed: false
   readonly property bool menuOpen: menuItem !== null || settingsMenu
   readonly property bool tucked: autohide && !(revealed || menuOpen || dragging || movingDock || holdOpen || insertIndex >= 0)
@@ -85,8 +90,52 @@ PanelWindow {
   readonly property int slotSize: iconSize + iconInset * 2
   readonly property int leftInset: position === "left" ? gap : 0
   readonly property int topInset: position === "top" ? gap : 0
-  // An app that is starting pulses down to this.
-  readonly property real pulseOpacity: 0.7
+  // An app that is starting bounces this far off the screen edge.
+  readonly property real bounceHeight: iconSize * 0.45
+  // Which way is inward, off the screen edge.
+  readonly property int inwardX: position === "left" ? 1 : position === "right" ? -1 : 0
+  readonly property int inwardY: position === "top" ? 1 : position === "bottom" ? -1 : 0
+
+  // Magnification, as on macOS: a lens follows the pointer along the dock.
+  // The icon under it grows to maxZoom, those within reach grow less the
+  // further off they are, and each is pushed aside by what the ones between
+  // it and the pointer have grown. The slots and their pointer handling stay
+  // put; only what is drawn moves. The spot under the pointer is never
+  // pushed, so the icon drawn there is the one whose slot the pointer is in.
+  readonly property real maxZoom: 1.6
+  readonly property real magnifyReach: slotSize * 2.5
+  // Where the pointer is along the dock, in the body's coordinates. It keeps
+  // its last place once the pointer leaves, for the lens to close there.
+  property real pointerAlong: 0
+  readonly property bool magnifying: bodyHover.hovered && contentShown && !hoverStale && !dragging && !movingDock && !menuOpen && insertIndex < 0
+  // How much the icon under the pointer has grown, eased in and out.
+  property real magnify: magnifying ? maxZoom - 1 : 0
+  Behavior on magnify { NumberAnimation { duration: Style.duration(150); easing.type: Easing.OutCubic } }
+
+  // The lens at a distance along the dock from the pointer: 1 under it,
+  // falling to 0 at its reach.
+  function lensAt(distance) {
+    var cos = Math.cos(Math.PI * Math.min(1, Math.abs(distance) / magnifyReach) / 2)
+    return cos * cos
+  }
+
+  // How far a spot at that distance is pushed for each unit of magnify: the
+  // lens summed from the pointer to it, so icons grow without overlapping.
+  function pushAt(distance) {
+    var within = Math.max(-magnifyReach, Math.min(magnifyReach, distance))
+    return within / 2 + magnifyReach / (2 * Math.PI) * Math.sin(Math.PI * within / magnifyReach)
+  }
+
+  // The slot under the pointer, whose name the label shows.
+  property Item labelSlot: null
+  // Where the line between the pinned apps and the ones only there while
+  // they run falls, counted in apps, or -1 with only one kind in the dock.
+  readonly property int dividerIndex: {
+    var pinned = dock ? dock.pinnedCount : 0
+    return pinned > 0 && pinned < dock.items.length ? pinned : -1
+  }
+
+  Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
   // Room inward of the dock for its menus: the tallest, the apps button's,
   // has five rows.
   readonly property int popupRoom: Style.spacing.popupRowHeight * 5 + Style.spacing.sm * 2 + Style.normalBorderWidth * 2 + gap * 2
@@ -177,10 +226,14 @@ PanelWindow {
   // Where this window sits on its screen, which a point from the app grid's
   // fullscreen surface is given in: against its edge, clear of the space
   // other surfaces such as the bar reserve. Hyprland lists that space as
-  // left, top, right, bottom.
+  // left, top, right, bottom. The room the dock keeps for itself is in there
+  // too, on its own edge, and does not move it.
   function origin() {
     var reserved = monitor && monitor.lastIpcObject && monitor.lastIpcObject.reserved ? monitor.lastIpcObject.reserved : [0, 0, 0, 0]
-    var left = reserved[0] || 0, top = reserved[1] || 0, right = reserved[2] || 0, bottom = reserved[3] || 0
+    function clear(index, edge) {
+      return Math.max(0, (reserved[index] || 0) - (window.position === edge ? window.reserve : 0))
+    }
+    var left = clear(0, "left"), top = clear(1, "top"), right = clear(2, "right"), bottom = clear(3, "bottom")
     var x = window.position === "right" ? screen.width - right - window.width : left
     var y = window.position === "bottom" ? screen.height - bottom - window.height : top
     return Qt.point(x, y)
@@ -332,10 +385,10 @@ PanelWindow {
   WlrLayershell.namespace: "omarchy-dock"
   WlrLayershell.layer: WlrLayer.Top
   WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
-  // Kept clear of the bar's reserved edge, without reserving one of its own:
-  // floating windows go where they are put.
+  // Kept clear of the bar's reserved edge. It reserves one of its own only
+  // while it is always out.
   exclusionMode: ExclusionMode.Normal
-  exclusiveZone: 0
+  exclusiveZone: window.reserve
 
   anchors {
     top: window.position !== "bottom"
@@ -409,10 +462,15 @@ PanelWindow {
   // of the screen edge, with more room past the ends than across: equal
   // room looks tighter at the ends, where the icons' own shapes fall away.
   // Along a side it is as wide as the slots: icons are as wide as they get
-  // more often than as tall, and a slim shelf pinches them.
+  // more often than as tall, and a slim shelf pinches them. Toward the screen
+  // edge it reaches the slots' own edge, which leaves room under the icons
+  // for the dots of the running apps. It stretches with the icons the lens
+  // pushes apart.
   Rectangle {
     readonly property int inset: window.iconInset - Style.spacing.sm
     readonly property int past: Style.spacing.xxs
+    readonly property real startPush: window.magnify > 0 ? window.magnify * window.pushAt(-window.pointerAlong) : 0
+    readonly property real endPush: window.magnify > 0 ? window.magnify * window.pushAt((window.vertical ? body.height : body.width) - window.pointerAlong) : 0
 
     id: shelf
 
@@ -440,10 +498,10 @@ PanelWindow {
     opacity: body.opacity
     color: Util.alpha(Commons.Color.background, 0.35)
     radius: Math.round(window.slotSize * 0.2)
-    x: window.vertical ? body.x + window.leftInset : body.x - past
-    y: window.vertical ? body.y - past : body.y + window.topInset + inset
-    width: window.vertical ? window.slotSize : body.width + past * 2
-    height: window.vertical ? body.height + past * 2 : window.slotSize - inset * 2
+    x: window.vertical ? body.x + window.leftInset : body.x - past + startPush
+    y: window.vertical ? body.y - past + startPush : body.y + window.topInset + (window.position === "bottom" ? inset : 0)
+    width: window.vertical ? window.slotSize : body.width + past * 2 + endPush - startPush
+    height: window.vertical ? body.height + past * 2 + endPush - startPush : window.slotSize - inset
   }
 
   Item {
@@ -533,8 +591,10 @@ PanelWindow {
       onHoveredChanged: if (!hovered && window.autohide) hideTimer.restart()
       // Only a real move clears it: the release itself reports the pointer too.
       onPointChanged: {
-        if (!window.hoverStale || window.dragging) return
         var at = point.position
+        // A pointer that has left reports no place worth following.
+        if (hovered && !window.dragging) window.pointerAlong = window.vertical ? at.y : at.x
+        if (!window.hoverStale || window.dragging) return
         if (Math.hypot(at.x - window.dropPoint.x, at.y - window.dropPoint.y) > Style.space(4)) window.hoverStale = false
       }
     }
@@ -553,6 +613,76 @@ PanelWindow {
         delegate: AppSlot {}
       }
     }
+
+    // The line between the pinned apps and those only there while they run.
+    // It stands on the boundary between their slots, pushed by the lens as
+    // the icons either side of it are, and steps out while a drag moves them.
+    Rectangle {
+      readonly property real at: (window.dividerIndex + 1) * window.slotSize
+      readonly property real push: window.magnify > 0 ? window.magnify * window.pushAt(at - window.pointerAlong) : 0
+      readonly property int inset: Style.spacing.sm
+
+      visible: window.dividerIndex > 0 && !window.dragging && window.insertIndex < 0
+      color: Util.alpha(Commons.Color.bar.text, 0.3)
+      x: slots.x + (window.vertical ? window.leftInset + window.iconInset + inset : at + push)
+      y: slots.y + (window.vertical ? at + push : window.topInset + window.iconInset + inset)
+      width: window.vertical ? window.iconSize - inset * 2 : 1
+      height: window.vertical ? 1 : window.iconSize - inset * 2
+    }
+  }
+
+  // The name of the app under the pointer, inward of its icon, as macOS shows
+  // it. It is there at once and follows the pointer from icon to icon; as it
+  // fades it keeps the place and the name it had.
+  BorderSurface {
+    id: nameTag
+
+    property Item anchor: null
+    readonly property bool on: !!window.labelSlot && window.labelSlot.title !== "" && window.magnifying
+    readonly property var spec: Border.surfaceSpec("tooltip", "border", Commons.Color.tooltip.border, Style.normalBorderWidth)
+    // How far the icon has grown inward, which the label stays clear of.
+    readonly property real rise: anchor ? window.iconSize * (anchor.zoom - 1) : 0
+    readonly property real clearance: window.gap * 2
+    // The middle of the icon along the dock, where the lens has pushed it.
+    readonly property real center: !anchor ? 0
+      : window.vertical ? body.y + slots.y + anchor.y + anchor.height / 2 + anchor.push
+      : body.x + slots.x + anchor.x + anchor.width / 2 + anchor.push
+
+    Connections {
+      target: window
+      function onLabelSlotChanged() { if (window.labelSlot) nameTag.anchor = window.labelSlot }
+    }
+
+    visible: opacity > 0
+    opacity: on ? 1 : 0
+    Behavior on opacity { NumberAnimation { duration: Style.duration(nameTag.on ? 120 : 80); easing.type: Easing.OutCubic } }
+
+    color: Commons.Color.tooltip.background
+    borderSpec: spec
+    radius: Style.cornerRadius
+    width: labelText.width
+    height: labelText.height
+    x: Math.round(window.position === "left" ? body.x + window.leftInset + window.iconInset + window.iconSize + rise + clearance
+      : window.position === "right" ? body.x + window.iconInset - rise - clearance - width
+      : Math.max(window.gap, Math.min(window.width - width - window.gap, center - width / 2)))
+    y: Math.round(window.position === "top" ? body.y + window.topInset + window.iconInset + window.iconSize + rise + clearance
+      : window.position === "bottom" ? body.y + window.iconInset - rise - clearance - height
+      : Math.max(window.gap, Math.min(window.height - height - window.gap, center - height / 2)))
+
+    Text {
+      id: labelText
+      textFormat: Text.PlainText
+      text: nameTag.anchor ? nameTag.anchor.title : ""
+      color: Commons.Color.tooltip.text
+      font.family: Style.font.family
+      font.pixelSize: Style.font.bodySmall
+      elide: Text.ElideRight
+      width: Math.min(implicitWidth, Style.space(260))
+      leftPadding: Border.left(nameTag.spec) + Style.spacing.controlPaddingX
+      rightPadding: Border.right(nameTag.spec) + Style.spacing.controlPaddingX
+      topPadding: Border.top(nameTag.spec) + Style.spacing.controlPaddingY
+      bottomPadding: Border.bottom(nameTag.spec) + Style.spacing.controlPaddingY
+    }
   }
 
   component Slot: Item {
@@ -563,6 +693,18 @@ PanelWindow {
     property bool hovered: mouse.containsMouse && !window.hoverStale && !window.dragging
     property bool pressed: mouse.pressed
     property alias mouse: mouse
+    // The name shown by the icon while the pointer is on it.
+    property string title: ""
+    // How far along the dock the slot's middle is from the pointer, and what
+    // the lens makes of that: the icon's size, and how far it is pushed.
+    readonly property real along: (window.vertical ? slots.y + y + height / 2 : slots.x + x + width / 2) - window.pointerAlong
+    readonly property real zoom: window.magnify > 0 ? 1 + window.magnify * window.lensAt(along) : 1
+    readonly property real push: window.magnify > 0 ? window.magnify * window.pushAt(along) : 0
+
+    onHoveredChanged: {
+      if (hovered) window.labelSlot = slot
+      else if (window.labelSlot === slot) window.labelSlot = null
+    }
 
     width: window.slotSize + (window.vertical ? window.gap : 0)
     height: window.slotSize + (window.vertical ? 0 : window.gap)
@@ -583,6 +725,7 @@ PanelWindow {
     property point pressPoint
     property bool dragged: false
 
+    title: strings.t("apps")
     mouse.cursorShape: window.movingDock ? Qt.ClosedHandCursor : Qt.PointingHandCursor
 
     // Where the pointer is on the screen, which the dock's edge is chosen by.
@@ -660,10 +803,12 @@ PanelWindow {
       y: window.topInset + window.iconInset
       width: window.iconSize
       height: window.iconSize
-      scale: appsSlot.hovered ? 1.15 : 1
+      scale: appsSlot.zoom
       transformOrigin: window.popOrigin
-
-      Behavior on scale { NumberAnimation { duration: Style.duration(120); easing.type: Easing.OutCubic } }
+      transform: Translate {
+        x: window.vertical ? 0 : appsSlot.push
+        y: window.vertical ? appsSlot.push : 0
+      }
 
       Grid {
         // Snapped to device pixels, so a scaled display can use its half steps.
@@ -698,10 +843,21 @@ PanelWindow {
     required property string key
     readonly property var modelData: window.dock ? window.dock.itemFor(key) : null
     readonly property bool launching: !!window.dock && window.dock.isLaunching(key)
+    readonly property bool running: !!modelData && modelData.windows.length > 0
     readonly property bool lifted: window.dragIndex === index
     property point pressPoint
     property bool dragged: false
-    property real pulse: 1
+    // How high the icon is in its bounce, from 0 on the shelf to 1.
+    property real bounce: 0
+    // The dragged icon stands a little larger than the rest.
+    property real lift: lifted ? 0.15 : 0
+
+    Behavior on lift { NumberAnimation { duration: Style.duration(120); easing.type: Easing.OutCubic } }
+
+    title: {
+      var entry = window.dock && modelData ? window.dock.entryFor(modelData) : null
+      return entry && entry.name ? entry.name : modelData ? modelData.key : ""
+    }
 
     // Slots between where the dragged app was and where it would land step
     // aside to make room; the dragged one follows the pointer.
@@ -781,34 +937,61 @@ PanelWindow {
       else window.dock.activate(appSlot.modelData)
     }
 
-    // Apps are drawn in full, running or not, and one that is starting pulses.
+    // Apps are drawn in full, running or not. The lens sizes and pushes the
+    // icon, and one that is starting bounces off the screen edge.
     AppIcon {
       x: window.leftInset + window.iconInset
       y: window.topInset + window.iconInset
       width: window.iconSize
       height: window.iconSize
       source: window.dock && appSlot.modelData ? window.dock.iconFor(appSlot.modelData) : ""
-      opacity: appSlot.launching ? appSlot.pulse : 1
       transform: Translate {
-        x: window.vertical ? 0 : appSlot.displayedShift
-        y: window.vertical ? appSlot.displayedShift : 0
+        x: (window.vertical ? 0 : appSlot.displayedShift + appSlot.push) + window.inwardX * appSlot.bounce * window.bounceHeight
+        y: (window.vertical ? appSlot.displayedShift + appSlot.push : 0) + window.inwardY * appSlot.bounce * window.bounceHeight
       }
-      scale: appSlot.lifted || appSlot.hovered ? 1.15 : 1
+      scale: Math.max(appSlot.zoom, 1 + appSlot.lift)
       transformOrigin: window.popOrigin
-
-      Behavior on scale { NumberAnimation { duration: Style.duration(120); easing.type: Easing.OutCubic } }
     }
 
-    // With animations off it holds still rather than spinning through
-    // zero-length steps.
+    // A running app has a dot between its icon and the screen edge. It moves
+    // along the dock with the icon, and stays down while the icon bounces.
+    Rectangle {
+      // Snapped to device pixels, so a scaled display can use its half steps.
+      readonly property real size: Math.round(Math.max(3, window.iconSize * 0.085) * Screen.devicePixelRatio) / Screen.devicePixelRatio
+      readonly property real reach: (window.iconSize + window.iconInset) / 2
+
+      visible: appSlot.running
+      width: size
+      height: size
+      radius: size / 2
+      color: Commons.Color.bar.text
+      opacity: 0.8
+      x: window.leftInset + window.iconInset + window.iconSize / 2 - window.inwardX * reach - size / 2
+      y: window.topInset + window.iconInset + window.iconSize / 2 - window.inwardY * reach - size / 2
+      transform: Translate {
+        x: window.vertical ? 0 : appSlot.displayedShift + appSlot.push
+        y: window.vertical ? appSlot.displayedShift + appSlot.push : 0
+      }
+
+      Behavior on color { ColorAnimation { duration: Style.duration(250); easing.type: Easing.OutCubic } }
+    }
+
+    // The bounce rises quickly and falls as a thrown thing does. With
+    // animations off the icon holds still rather than spinning through
+    // zero-length steps. One cut short comes down from where it was.
     SequentialAnimation {
       running: appSlot.launching && !Style.reduceMotion
       loops: Animation.Infinite
-      onRunningChanged: if (!running) appSlot.pulse = 1
+      onRunningChanged: {
+        if (running) land.stop()
+        else land.start()
+      }
 
-      NumberAnimation { target: appSlot; property: "pulse"; from: 1; to: window.pulseOpacity; duration: Style.duration(500); easing.type: Easing.InOutSine }
-      NumberAnimation { target: appSlot; property: "pulse"; to: 1; duration: Style.duration(500); easing.type: Easing.InOutSine }
+      NumberAnimation { target: appSlot; property: "bounce"; to: 1; duration: Style.duration(280); easing.type: Easing.OutQuad }
+      NumberAnimation { target: appSlot; property: "bounce"; to: 0; duration: Style.duration(280); easing.type: Easing.InQuad }
     }
+
+    NumberAnimation { id: land; target: appSlot; property: "bounce"; to: 0; duration: Style.duration(140); easing.type: Easing.InQuad }
   }
 
   // A theme switch redraws Omarchy's app icons. The icon on screen stays until
@@ -847,7 +1030,8 @@ PanelWindow {
     Image {
       id: current
       anchors.fill: parent
-      sourceSize: Qt.size(window.iconSize * 2, window.iconSize * 2)
+      // Large enough to stay sharp at the lens's fullest, on this screen.
+      sourceSize: Qt.size(Math.ceil(window.iconSize * window.maxZoom * Screen.devicePixelRatio), Math.ceil(window.iconSize * window.maxZoom * Screen.devicePixelRatio))
       fillMode: Image.PreserveAspectFit
       asynchronous: true
       smooth: true

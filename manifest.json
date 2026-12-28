@@ -1,14 +1,18 @@
 {
   "schemaVersion": 1,
-  "id": "omarchy.dock",
-  "name": "Dock",
+  "id": "sojiroh.dock",
+  "name": "macOS Dock",
   "version": "1.0.0",
-  "author": "Omarchy",
-  "description": "App dock shown on floating workspaces",
+  "author": "Sojiroh",
+  "license": "MIT",
+  "description": "Omarchy's dock with macOS behavior: magnification, running-app dots, name labels, a launch bounce, a divider before running-only apps, and room of its own while always out.",
   "kinds": [
     "service"
   ],
   "entryPoints": {
     "service": "Dock.qml"
+  },
+  "omarchy": {
+    "clonedFrom": "omarchy.dock"
   }
 }

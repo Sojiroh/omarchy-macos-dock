@@ -3,6 +3,7 @@ import Quickshell
 import Quickshell.Hyprland
 import Quickshell.Io
 import qs.Commons
+import qs.services
 import "DockModel.js" as DockModel
 
 // An app dock: pinned apps, running apps, and a grid of every app. A floating
@@ -15,10 +16,57 @@ Item {
 
   property var shell: null
   property var manifest: null
+  property string omarchyPath: Quickshell.env("OMARCHY_PATH")
 
-  readonly property var appLibrary: shell ? shell.appLibrary : null
-  readonly property var dockConfig: shell && shell.shellConfig && shell.shellConfig.dock ? shell.shellConfig.dock : ({})
-  readonly property var defaultDockConfig: shell && shell.defaultsConfig && shell.defaultsConfig.dock ? shell.defaultsConfig.dock : ({})
+  // A cloned dock is a plugin of the user's, and the shell hands those neither
+  // its config nor its app library. So this dock reads shell.json itself, as
+  // the shell does, and keeps an app library of its own.
+  property var shellConfig: ({})
+  property var defaultsConfig: ({})
+
+  function parseConfig(text) {
+    try {
+      var parsed = JSON.parse(String(text || ""))
+      return Util.isPlainObject(parsed) && parsed.version === 1 ? parsed : null
+    } catch (e) {
+      return null
+    }
+  }
+
+  // A shell.json that can be used stands in for the defaults whole.
+  function applyConfig() {
+    var defaults = root.parseConfig(defaultsFile.text()) || ({})
+    root.defaultsConfig = defaults
+    root.shellConfig = root.parseConfig(userConfigFile.text()) || defaults
+  }
+
+  FileView {
+    id: defaultsFile
+    path: root.omarchyPath + "/config/omarchy/shell.json"
+    blockLoading: true
+    watchChanges: true
+    printErrors: false
+    onLoaded: root.applyConfig()
+    onLoadFailed: root.applyConfig()
+    onFileChanged: reload()
+  }
+
+  FileView {
+    id: userConfigFile
+    path: Quickshell.env("HOME") + "/.config/omarchy/shell.json"
+    blockLoading: true
+    watchChanges: true
+    printErrors: false
+    onLoaded: root.applyConfig()
+    onLoadFailed: root.applyConfig()
+    onFileChanged: reload()
+  }
+
+  AppLibrary { id: library }
+
+  readonly property var appLibrary: library
+  readonly property var dockConfig: shellConfig.dock ? shellConfig.dock : ({})
+  readonly property var defaultDockConfig: defaultsConfig.dock ? defaultsConfig.dock : ({})
   readonly property string position: DockModel.normalizePosition(dockConfig.position)
   readonly property bool vertical: DockModel.isVertical(position)
   readonly property string visibility: DockModel.normalizeVisibility(dockConfig.visibility, dockConfig.autohide)
@@ -115,7 +163,15 @@ Item {
       })
     }
 
-    return DockModel.orderItems(DockModel.buildItems(pinned, windows), root.order)
+    return DockModel.pinnedFirst(DockModel.orderItems(DockModel.buildItems(pinned, windows), root.order))
+  }
+
+  // How many of the items are pinned: they come first, and the dock draws a
+  // line after them.
+  readonly property int pinnedCount: {
+    var count = 0
+    while (count < root.items.length && root.items[count].pinned) count++
+    return count
   }
 
   readonly property var itemsByKey: {
@@ -156,8 +212,8 @@ Item {
     root.settleLaunches()
   }
 
-  // An app launched from the dock pulses its dot until a new window of it
-  // shows up, a bar panel opens, or ten seconds pass.
+  // An app launched from the dock bounces until a new window of it shows up,
+  // a bar panel opens, or ten seconds pass.
   property var launches: ({})
   readonly property int launchTimeout: 10000
 
@@ -331,8 +387,8 @@ Item {
     root.placeAt(key, from >= 0 && from < index ? index - 1 : index)
   }
 
-  // Keeping an app in the dock puts it at the end; taking one out leaves it in
-  // its slot while it still runs.
+  // Keeping an app in the dock puts it at the end of the pinned apps; taking
+  // one out moves it past the line, among the running ones, while it still runs.
   function setPinned(key, pinned) {
     if (!key) return
     if (pinned) {
