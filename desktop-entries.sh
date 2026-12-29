@@ -12,10 +12,12 @@ desktop_names=${1:-}
 
 # The directories searched are named by the environment and hold whatever is
 # installed, so the scan is bounded however much that is: this many entries,
-# none larger than this, and all of it within this many seconds. Past a limit
-# the shell goes without the rest.
+# none larger than this or with a longer id, and all of it within this many
+# seconds. Past a limit the shell goes without the rest. What is reported is
+# bounded with it: an id, and one of the two click modes or none.
 max_entries=2048
 max_entry_kb=256
+max_id_length=255
 deadline=10
 
 declare -A seen_ids=()
@@ -35,6 +37,7 @@ collect_dir() {
     id=${file#"$dir"/}
     id=${id%.desktop}
     id=${id//\//-}
+    (( ${#id} <= max_id_length )) || continue
     [[ -n ${seen_ids[$id]+set} ]] && continue
     seen_ids[$id]=1
     files+=("$file")
@@ -103,7 +106,7 @@ timeout "$left" awk -v desktop_names="$desktop_names" '
       only_show_in = value
     } else if (key == "NotShowIn") {
       not_show_in = value
-    } else if (key == "X-Omarchy-Dock-Click") {
+    } else if (key == "X-Omarchy-Dock-Click" && (value == "new" || value == "workspace")) {
       dock_click = value
     }
   }

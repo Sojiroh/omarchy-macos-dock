@@ -22,6 +22,9 @@ Item {
   property var desktopHiddenEntryIds: ({})
   // Desktop id -> X-Omarchy-Dock-Click, which Quickshell doesn't parse.
   property var dockClickModes: ({})
+  // What the scan under way has found so far.
+  property var pendingHiddenEntryIds: ({})
+  property var pendingDockClickModes: ({})
 
   // Maps an icon name to a file on disk (e.g. "omacut" -> ".../apps/omacut.svg").
   // Used as a fallback for icons that Qt's themed lookup misses because they were
@@ -186,19 +189,19 @@ Item {
     root.appsChanged()
   }
 
-  function loadDesktopEntryScan(rawText) {
-    var hidden = ({})
-    var dockClicks = ({})
-    var lines = String(rawText || "").split(/\n/)
-    for (var i = 0; i < lines.length; i++) {
-      var fields = lines[i].split("\t")
-      var id = root.normalizeDesktopId(fields[fields.length - 1])
-      if (id.length === 0) continue
-      if (fields[0] === "hidden") hidden[id] = true
-      else if (fields[0] === "dock-click") dockClicks[id] = fields[1]
-    }
-    root.desktopHiddenEntryIds = hidden
-    root.dockClickModes = dockClicks
+  // One finding of the scan, taken as it arrives: the output is never held
+  // whole, only the ids it names and a click mode that is one of the two.
+  function readDesktopEntryLine(line) {
+    var fields = String(line || "").split("\t")
+    var id = root.normalizeDesktopId(fields[fields.length - 1])
+    if (id.length === 0) return
+    if (fields[0] === "hidden") root.pendingHiddenEntryIds[id] = true
+    else if (fields[0] === "dock-click" && (fields[1] === "new" || fields[1] === "workspace")) root.pendingDockClickModes[id] = fields[1]
+  }
+
+  function loadDesktopEntryScan() {
+    root.desktopHiddenEntryIds = root.pendingHiddenEntryIds
+    root.dockClickModes = root.pendingDockClickModes
     root.appsChanged()
   }
 
@@ -277,11 +280,6 @@ Item {
     return "bash " + Util.shellQuote(script) + " " + Util.shellQuote(desktop)
   }
 
-  QtObject {
-    id: desktopEntryOutput
-    property string text: ""
-  }
-
   // Both scans must run in non-login shells. A login shell sources the user's
   // profile, and tools like mise touch ~/.local/share on activation — a
   // directory the desktop-entry watcher monitors — so every scan would
@@ -289,12 +287,15 @@ Item {
   Process {
     id: desktopEntryScan
     command: ["bash", "-c", root.desktopEntryScanCommand()]
-    stdout: SplitParser { onRead: function(line) { desktopEntryOutput.text += line + "\n" } }
-    onStarted: desktopEntryOutput.text = ""
+    stdout: SplitParser { onRead: function(line) { root.readDesktopEntryLine(line) } }
+    onStarted: {
+      root.pendingHiddenEntryIds = ({})
+      root.pendingDockClickModes = ({})
+    }
     // A scan that ran out of time read only some of the entries, so what the
     // last whole one found stands.
     onExited: function(exitCode) {
-      if (exitCode === 0) root.loadDesktopEntryScan(desktopEntryOutput.text)
+      if (exitCode === 0) root.loadDesktopEntryScan()
       if (root.desktopEntryRescanQueued) {
         root.desktopEntryRescanQueued = false
         running = true

@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "sojiroh.dock",
   "name": "macOS Dock",
-  "version": "2.2.1",
+  "version": "2.2.2",
   "author": "Sojiroh",
   "license": "MIT",
   "description": "A resizable dock with macOS behavior: magnification, live window previews, running indicators and badges, and Downloads and Trash, independent of the built-in dock.",
