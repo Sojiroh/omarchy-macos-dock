@@ -217,21 +217,30 @@ Item {
     // precedence, prefers Adwaita/AdwaitaLegacy/hicolor over unrelated themes
     // within a directory, picks the largest PNG size, and avoids streaming
     // thousands of shadowed duplicates into QML.
+    //
+    // The directories are named by the environment and hold whatever is
+    // installed, so the scan is bounded however much that is: the searching
+    // stops after ten seconds, 250,000 paths are weighed at most, none longer
+    // than 1,024 characters, and 20,000 icons are kept. Past a limit the index
+    // is what was found by then.
     return [
       'dirs=("$HOME/.icons" "${XDG_DATA_HOME:-$HOME/.local/share}/icons");',
       'IFS=":" read -ra xdg_dirs <<< "${XDG_DATA_DIRS:-/usr/local/share:/usr/share}";',
       'for d in "${xdg_dirs[@]}"; do [[ -n $d ]] && dirs+=("$d/icons"); done;',
       '{',
       '  for base in "${dirs[@]}"; do',
-      '    [[ -d $base ]] && find "$base" \\( \\( -path "*/apps/*" -o -path "*/devices/*" \\) \\( -name "*.svg" -o -name "*.png" \\) -o \\( -path "*/mimetypes/*" -name "application-x-executable.png" \\) \\) 2>/dev/null;',
+      '    left=$((10 - SECONDS)); (( left > 0 )) || break;',
+      '    [[ -d $base ]] && timeout "$left" find "$base" \\( \\( -path "*/apps/*" -o -path "*/devices/*" \\) \\( -name "*.svg" -o -name "*.png" \\) -o \\( -path "*/mimetypes/*" -name "application-x-executable.png" \\) \\) 2>/dev/null;',
       '    echo;',
       '  done;',
-      '  find /usr/share/pixmaps -maxdepth 1 \\( -name "*.svg" -o -name "*.png" \\) 2>/dev/null;',
-      '} | awk \'',
+      '  left=$((10 - SECONDS)); (( left > 0 )) && timeout "$left" find /usr/share/pixmaps -maxdepth 1 \\( -name "*.svg" -o -name "*.png" \\) 2>/dev/null;',
+      '} | head -n 250000 | awk -v max_names=20000 -v max_path=1024 \'',
       '!length { dir++; next }',
+      'length($0) > max_path { next }',
       '{',
       '  name = $0; sub(/^.*\\//, "", name); sub(/\\.[^.]+$/, "", name);',
       '  if (!length(name)) next;',
+      '  if (!(name in best) && count >= max_names) next;',
       '  is_png = !/\\.svg$/;',
       '  tier = ($0 ~ /\\/(Adwaita|AdwaitaLegacy|hicolor)\\//) ? 0 : ($0 ~ /\\/HighContrast\\//) ? 2 : 1;',
       '  sz = is_png && match($0, /\\/[0-9]+x[0-9]+[@\\/]/) ? substr($0, RSTART + 1) + 0 : 0;',
@@ -282,8 +291,10 @@ Item {
     command: ["bash", "-c", root.desktopEntryScanCommand()]
     stdout: SplitParser { onRead: function(line) { desktopEntryOutput.text += line + "\n" } }
     onStarted: desktopEntryOutput.text = ""
-    onExited: {
-      root.loadDesktopEntryScan(desktopEntryOutput.text)
+    // A scan that ran out of time read only some of the entries, so what the
+    // last whole one found stands.
+    onExited: function(exitCode) {
+      if (exitCode === 0) root.loadDesktopEntryScan(desktopEntryOutput.text)
       if (root.desktopEntryRescanQueued) {
         root.desktopEntryRescanQueued = false
         running = true

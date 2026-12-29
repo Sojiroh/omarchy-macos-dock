@@ -15,6 +15,11 @@ import zlib
 
 CACHE_VERSION = 2
 
+# Icons are whatever is installed, so each is bounded before it is read or
+# unpacked: a larger file, or a picture of more pixels, is left unscaled.
+MAX_ICON_BYTES = 8 * 1024 * 1024
+MAX_ICON_PIXELS = 1024 * 1024
+
 
 def png_bbox(raw, drop_omarchy_shadow=False):
     if len(raw) < 24 or raw[:8] != b"\x89PNG\r\n\x1a\n":
@@ -33,7 +38,7 @@ def png_bbox(raw, drop_omarchy_shadow=False):
             has_trns = True
         elif ctype == b"IDAT":
             idat.extend(data)
-    if w <= 0 or h <= 0 or ilace != 0:
+    if w <= 0 or h <= 0 or ilace != 0 or w * h > MAX_ICON_PIXELS:
         return None
     if ct in (0, 2) and not has_trns:
         return (1.0, 1.0)
@@ -45,8 +50,10 @@ def png_bbox(raw, drop_omarchy_shadow=False):
     bpp = channels * sample_bytes
     alpha_off = bpp - sample_bytes
     stride = w * bpp
-    dec = zlib.decompress(bytes(idat))
-    if len(dec) < h * (stride + 1):
+    # Unpacked only as far as the picture's own size, whatever the data holds.
+    expected = h * (stride + 1)
+    dec = zlib.decompressobj().decompress(idat, expected)
+    if len(dec) < expected:
         return None
 
     p = 0
@@ -106,6 +113,9 @@ def png_bbox(raw, drop_omarchy_shadow=False):
 
 def compute_scale(path, axis="h"):
     low = path.lower()
+    size = os.path.getsize(path)
+    if size > MAX_ICON_BYTES:
+        return 1.0
     raw = None
     if low.endswith(".svg"):
         try:
@@ -119,7 +129,7 @@ def compute_scale(path, axis="h"):
             return None
     elif low.endswith(".png"):
         with open(path, "rb") as f:
-            raw = f.read()
+            raw = f.read(size)
     else:
         return 1.0
 

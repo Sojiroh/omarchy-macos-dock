@@ -10,6 +10,14 @@
 
 desktop_names=${1:-}
 
+# The directories searched are named by the environment and hold whatever is
+# installed, so the scan is bounded however much that is: this many entries,
+# none larger than this, and all of it within this many seconds. Past a limit
+# the shell goes without the rest.
+max_entries=2048
+max_entry_kb=256
+deadline=10
+
 declare -A seen_ids=()
 files=()
 ids=()
@@ -17,8 +25,11 @@ ids=()
 collect_dir() {
   local dir=$1
   local file id
+  local left=$(( deadline - SECONDS ))
+  local room=$(( max_entries - ${#files[@]} ))
 
   [[ -d $dir ]] || return 0
+  (( left > 0 && room > 0 )) || return 0
 
   while IFS= read -r -d '' file; do
     id=${file#"$dir"/}
@@ -28,7 +39,7 @@ collect_dir() {
     seen_ids[$id]=1
     files+=("$file")
     ids+=("$id")
-  done < <(find "$dir" -type f -name '*.desktop' -print0 2>/dev/null | sort -z)
+  done < <(timeout "$left" find "$dir" -type f -name '*.desktop' -size "-$(( max_entry_kb + 1 ))k" -print0 2>/dev/null | head -z -n "$room" | sort -z)
 }
 
 collect_dir "$HOME/.local/share/applications"
@@ -42,7 +53,12 @@ collect_dir "$HOME/.nix-profile/share/applications"
 
 (( ${#files[@]} > 0 )) || exit 0
 
-awk -v desktop_names="$desktop_names" '
+# Reading them gets what is left of the time. A scan cut short has findings for
+# only some of the entries, and says so with its exit status.
+left=$(( deadline - SECONDS ))
+(( left > 0 )) || exit 124
+
+timeout "$left" awk -v desktop_names="$desktop_names" '
   BEGIN {
     n = split(desktop_names, parts, ":")
     for (i = 1; i <= n; i++) {
